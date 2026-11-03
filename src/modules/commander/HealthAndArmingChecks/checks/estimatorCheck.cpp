@@ -46,6 +46,9 @@ EstimatorChecks::EstimatorChecks()
 
 void EstimatorChecks::checkAndReport(const Context &context, Report &reporter)
 {
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	checkMovingBase(context, reporter);
+#endif
 	sensor_gps_s vehicle_gps_position;
 
 	if (_vehicle_gps_position_sub.copy(&vehicle_gps_position)) {
@@ -134,6 +137,72 @@ void EstimatorChecks::checkAndReport(const Context &context, Report &reporter)
 
 	lowPositionAccuracy(context, reporter, lpos);
 }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+void EstimatorChecks::checkMovingBase(const Context &context, Report &reporter)
+{
+	if (context.isArmed()) { return; }
+
+	// Refresh these cached handles at the prearm boundary as well as the normal
+	// parameter-update cadence. A live enable must not leave a stale open gate.
+	// No name lookup or per-IMU parameter read is added.
+	_param_mb_al_en.update();
+	_param_mb_role.update();
+
+	const bool enabled = _param_mb_al_en.get() && _param_mb_role.get() == 2;
+	moving_base_status_s status{};
+	const bool have_status = _moving_base_init_sub.copy(&status);
+	_moving_base_injected |= have_status && status.injected;
+
+	if (!enabled && !_moving_base_injected) { return; }
+
+	_param_sens_imu_mode.update();
+
+	const uint64_t now = hrt_absolute_time();
+	const bool fresh = have_status && status.timestamp && now >= status.timestamp && now - status.timestamp < 500000
+			   && status.timestamp_sample && now >= status.timestamp_sample && now - status.timestamp_sample < 500000;
+	bool owns_primary = false;
+
+	if (_param_sens_imu_mode.get() == 0) {
+		estimator_selector_status_s selector{};
+		owns_primary = _estimator_selector_status_sub.copy(&selector) && selector.timestamp && now >= selector.timestamp
+			       && now - selector.timestamp < 2_s && status.multi_mode
+			       && status.estimator_instance == selector.primary_instance
+			       && status.selector_generation == selector.instance_changed_count
+			       && status.gyro_device_id && status.gyro_device_id == selector.gyro_device_id;
+
+	} else if (_param_sens_imu_mode.get() == 1) {
+		sensor_selection_s sensor{};
+		owns_primary = _mb_sensor_selection_sub.copy(&sensor) && !status.multi_mode && status.estimator_instance == 0
+			       && status.gyro_device_id && status.gyro_device_id == sensor.gyro_device_id;
+	}
+
+	const bool ready = enabled && fresh && owns_primary && status.ready && status.injected;
+
+	if (!ready) {
+		/* EVENT
+		 * @description Complete moving-base initialization and independent verification on the ground.
+		 */
+		reporter.armingCheckFailure(NavModes::All, health_component_t::local_position_estimate,
+					    events::ID("check_moving_base_initialization"),
+					    events::Log::Error,
+					    "Moving-base initialization not verified");
+
+		if (reporter.mavlink_log_pub()) {
+			mavlink_log_critical(reporter.mavlink_log_pub(), "Preflight Fail: moving-base init not verified");
+		}
+
+	} else if (status.direct_warning) {
+		/* EVENT
+		 * @description The additional alignment filter was bypassed; common verification still passed.
+		 */
+		reporter.armingCheckFailure(NavModes::None, health_component_t::local_position_estimate,
+					    events::ID("check_moving_base_direct"),
+					    events::Log::Warning,
+					    "Moving-base initialization used direct fallback");
+	}
+}
+#endif
 
 void EstimatorChecks::checkEstimatorStatus(const Context &context, Report &reporter,
 		const estimator_status_s &estimator_status, NavModes required_groups)

@@ -144,7 +144,6 @@ set(msg_files
 	Mission.msg
 	MissionResult.msg
 	MountOrientation.msg
-	MovingBaseReference.msg
 	NavigatorMissionItem.msg
 	NavigatorStatus.msg
 	NeuralControl.msg
@@ -303,6 +302,40 @@ if(CONFIG_MODULES_VISION_TARGET_ESTIMATOR)
 		FiducialMarkerPosReport.msg
 		FiducialMarkerYawReport.msg
 		PrecLandStatus.msg)
+endif()
+
+# MovingBase: one maintained source, separate original uORB layouts at build time.
+# This is a source container, not a new runtime union message.
+set(moving_base_source "${CMAKE_CURRENT_SOURCE_DIR}/MovingBase.msg")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${moving_base_source}")
+file(STRINGS "${moving_base_source}" moving_base_lines ENCODING UTF-8)
+set(moving_base_expected MovingBaseReference MovingBaseState MovingBaseStatus)
+set(moving_base_name "")
+set(moving_base_content "")
+list(APPEND moving_base_lines "# MESSAGE END")
+foreach(line IN LISTS moving_base_lines)
+	if(line MATCHES "^# MESSAGE ([A-Za-z][A-Za-z0-9_]*)$")
+		set(next_name "${CMAKE_MATCH_1}")
+		if(moving_base_name)
+			set(output "${CMAKE_CURRENT_BINARY_DIR}/MovingBase/${moving_base_name}.msg")
+			file(GENERATE OUTPUT "${output}" CONTENT "${moving_base_content}")
+			list(APPEND msg_files "${output}")
+		endif()
+		if(next_name STREQUAL "END")
+			break()
+		endif()
+		if(NOT next_name IN_LIST moving_base_expected)
+			message(FATAL_ERROR "Unknown or duplicate MovingBase message section: ${next_name}")
+		endif()
+		list(REMOVE_ITEM moving_base_expected "${next_name}")
+		set(moving_base_name "${next_name}")
+		set(moving_base_content "")
+	elseif(moving_base_name)
+		string(APPEND moving_base_content "${line}\n")
+	endif()
+endforeach()
+if(moving_base_expected)
+	message(FATAL_ERROR "Missing MovingBase message section: ${moving_base_expected}")
 endif()
 
 px4_list_make_absolute(msg_files ${CMAKE_CURRENT_SOURCE_DIR} ${msg_files})

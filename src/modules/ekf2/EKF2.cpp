@@ -48,6 +48,27 @@ static px4::atomic<EKF2 *> _objects[EKF2_MAX_INSTANCES] {};
 static px4::atomic<EKF2Selector *> _ekf2_selector {nullptr};
 #endif // CONFIG_EKF2_MULTI_INSTANCE
 
+#if defined(CONFIG_EKF2_MOVING_BASE)
+namespace
+{
+pthread_mutex_t mb_initializer_mutex = PTHREAD_MUTEX_INITIALIZER;
+moving_base::Initializer *mb_initializer{nullptr};
+unsigned mb_users{};
+
+// Only the selected primary attempts a lease. Never wait in an IMU work queue;
+// a concurrent selector handover defers this extra processing, not native EKF.
+class MovingBaseLease
+{
+public:
+	~MovingBaseLease() { unlock(); }
+	bool acquire() { _held = pthread_mutex_trylock(&mb_initializer_mutex) == 0; return _held; }
+	void unlock() { if (_held) { pthread_mutex_unlock(&mb_initializer_mutex); _held = false; } }
+private:
+	bool _held{false};
+};
+} // namespace
+#endif
+
 EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
 	ModuleParams(nullptr),
 	ScheduledWorkItem(MODULE_NAME, config),
@@ -220,12 +241,34 @@ EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
 	_param_ekf2_abl_tau(_params->ekf2_abl_tau),
 	_param_ekf2_gyr_b_lim(_params->ekf2_gyr_b_lim)
 {
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	pthread_mutex_lock(&mb_initializer_mutex);
+	++mb_users;
+
+	// Allocate once during module construction, never in the IMU work queue.
+	// Role 2 reserves the shared object even with MB_AL_EN=0 so enabling the
+	// initialization gate does not allocate in Run(). Roles 0/1 reserve nothing.
+	if (!mb_initializer && _param_mb_role.get() == 2) {
+		mb_initializer = new moving_base::Initializer();
+
+		if (!mb_initializer) { PX4_ERR("MB initializer allocation failed; restart EKF on ground"); }
+	}
+
+	pthread_mutex_unlock(&mb_initializer_mutex);
+#endif
 	initFusionControl();
 	AdvertiseTopics();
 }
 
 EKF2::~EKF2()
 {
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	pthread_mutex_lock(&mb_initializer_mutex);
+
+	if (--mb_users == 0) { delete mb_initializer; mb_initializer = nullptr; }
+
+	pthread_mutex_unlock(&mb_initializer_mutex);
+#endif
 	perf_free(_ekf_update_perf);
 	perf_free(_msg_missed_imu_perf);
 }
@@ -432,6 +475,11 @@ int EKF2::print_status(bool verbose)
 		     _instance, (double)_ekf.get_dt_ekf_avg(), _ekf.attitude_valid(),
 		     _ekf.isLocalHorizontalPositionValid(), _ekf.isGlobalHorizontalPositionValid());
 
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	PX4_INFO_RAW("ekf2:%d moving-base seed: %llu\n", _instance,
+		     (unsigned long long)_ekf.movingBaseInitializedSample());
+#endif
+
 	perf_print_counter(_ekf_update_perf);
 	perf_print_counter(_msg_missed_imu_perf);
 
@@ -467,6 +515,8 @@ void EKF2::Run()
 
 		// force advertise topics immediately for logging (EKF2_LOG_VERBOSE, per aid source control)
 		AdvertiseTopics();
+
+
 
 #if defined(CONFIG_EKF2_GNSS)
 		_ekf.set_min_required_gps_health_time(_param_ekf2_req_gps_h.get() * 1_s);
@@ -622,6 +672,9 @@ void EKF2::Run()
 	}
 
 	bool imu_updated = false;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	bool moving_base_clipped = false;
+#endif
 	imuSample imu_sample_new {};
 
 	hrt_abstime imu_dt = 0; // for tracking time slip later
@@ -639,6 +692,9 @@ void EKF2::Run()
 
 		if (imu_updated) {
 			imu_sample_new.time_us = imu.timestamp_sample;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			moving_base_clipped = imu.delta_angle_clipping || imu.delta_velocity_clipping;
+#endif
 			imu_sample_new.delta_ang_dt = imu.delta_angle_dt * 1.e-6f;
 			imu_sample_new.delta_ang = Vector3f{imu.delta_angle};
 			imu_sample_new.delta_vel_dt = imu.delta_velocity_dt * 1.e-6f;
@@ -700,6 +756,9 @@ void EKF2::Run()
 
 		if (imu_updated) {
 			imu_sample_new.time_us = sensor_combined.timestamp;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			moving_base_clipped = sensor_combined.gyro_clipping || sensor_combined.accelerometer_clipping;
+#endif
 			imu_sample_new.delta_ang_dt = sensor_combined.gyro_integral_dt * 1.e-6f;
 			imu_sample_new.delta_ang = Vector3f{sensor_combined.gyro_rad} * imu_sample_new.delta_ang_dt;
 			imu_sample_new.delta_vel_dt = sensor_combined.accelerometer_integral_dt * 1.e-6f;
@@ -820,11 +879,68 @@ void EKF2::Run()
 #endif // CONFIG_EKF2_RANGING_BEACON
 		UpdateSystemFlagsSample(ekf2_timestamps);
 
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		MovingBaseLease mb_lease;
+		moving_base::Initializer *initializer = nullptr;
+		const bool mb_enabled = _param_mb_al_en.get() && _param_mb_role.get() == 2;
+
+		if ((mb_enabled || _mb_participated) && (!_mb_diagnostics_only || now >= _mb_diagnostics_last + 100_ms)) {
+			_mb_diagnostics_last = now;
+			bool selected = !_multi_mode;
+
+			if (_multi_mode) {
+				_mb_selector_sub.update(&_mb_selector);
+				selected = _mb_selector.timestamp && now >= _mb_selector.timestamp
+					   && now - _mb_selector.timestamp < 2_s && _mb_selector.primary_instance == _instance
+					   && _mb_selector.gyro_device_id == _device_id_gyro;
+			}
+
+			// Backups keep native fusion. Disabling also cancels any pending seed.
+			if (!selected || !mb_enabled) { _ekf.enableMovingBaseInitialization(false); }
+
+			if (selected && mb_lease.acquire()) {
+				initializer = mb_initializer;
+
+				if (initializer) {
+					_mb_participated = true;
+					initializer->configure(_param_mb_al_en.get(), _param_mb_role.get() == 2,
+							       _param_mb_al_budget.get(), _param_mb_src_sys.get(), _param_mb_src_comp.get());
+					const bool bound = initializer->bind(_instance, _device_id_gyro,
+									    _multi_mode ? _mb_selector.instance_changed_count : 0, _multi_mode);
+					_ekf.enableMovingBaseInitialization(mb_enabled && bound);
+					initializer->prepare(_ekf, imu_sample_new, _device_id_gyro, moving_base_clipped, _param_ekf2_gps_yaw_off.get());
+					_mb_diagnostics_only = initializer->diagnostics_only();
+				}
+
+				// No lease across native computation unless a verification/sample
+				// is actually prepared. Disabled/armed diagnostics are lightweight.
+				if (!initializer || !initializer->prepared()) { initializer = nullptr; mb_lease.unlock(); }
+			}
+		}
+#endif
+
 		// run the EKF update and output
 		const hrt_abstime ekf_update_start = hrt_absolute_time();
 
-		if (_ekf.update()) {
-			perf_set_elapsed(_ekf_update_perf, hrt_elapsed_time(&ekf_update_start));
+		const bool ekf_updated = _ekf.update();
+
+		if (ekf_updated) { perf_set_elapsed(_ekf_update_perf, hrt_elapsed_time(&ekf_update_start)); }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		if (initializer) { initializer->finish(_ekf, hrt_absolute_time(), ekf_updated); }
+
+		mb_lease.unlock();
+
+		// Let the native selector discover real IMU identity even when moving
+		// motion prevents static initialization. No valid attitude is advertised.
+		if (_multi_mode && mb_enabled && !ekf_updated && !_ekf.attitude_valid()
+		    && now >= _mb_bootstrap_status_last + 20_ms) {
+			PublishStatus(now);
+			_mb_bootstrap_status_last = now;
+		}
+#endif
+
+		if (ekf_updated) {
 
 			PublishLocalPosition(now);
 			PublishOdometry(now, imu_sample_new);

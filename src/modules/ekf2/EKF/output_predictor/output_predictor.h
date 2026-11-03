@@ -54,6 +54,12 @@ public:
 	// modify output filter to match the the EKF state at the fusion time horizon
 	void alignOutputFilter(const matrix::Quatf &quat_state, const matrix::Vector3f &vel_state,
 			       const LatLonAlt &gpos_state);
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	void collectMovingBaseOutput();
+	bool hasMovingBaseOutput(uint64_t sample);
+	void alignMovingBaseOutput(uint64_t sample, const matrix::Quatf &q, const matrix::Vector3f &velocity,
+				   const LatLonAlt &gpos);
+#endif
 	/*
 	* Implement a strapdown INS algorithm using the latest IMU data at the current time horizon.
 	* Buffer the INS states and calculate the difference with the EKF states at the delayed fusion time horizon.

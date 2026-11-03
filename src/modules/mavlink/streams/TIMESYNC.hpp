@@ -62,6 +62,8 @@ private:
 		msg.tc1 = 0;
 		msg.ts1 = hrt_absolute_time() * 1000; // boot time in nanoseconds
 
+		_mavlink->moving_base_timesync_request(msg.ts1);
+
 		mavlink_msg_timesync_send_struct(_mavlink->get_channel(), &msg);
 
 		return true;

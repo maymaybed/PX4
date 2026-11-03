@@ -168,10 +168,28 @@ bool Ekf::update()
 			_dt_ekf_avg = 0.99f * _dt_ekf_avg + 0.01f * input;
 		}
 
+		bool moving_base_seeded = false;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		// Save cycle bookkeeping before any external reset, so a native reset
+		// later in this same cycle accumulates its delta rather than hiding ours.
+		_control_status_prev.value = _control_status.value;
+		_state_reset_count_prev = _state_reset_status.reset_count;
+
+		// A cold start must not require a static accelerometer tilt estimate.
+		// The external state already represents this sample's END, so do not
+		// predict the same increment again after accepting a cold seed.
+		if (!_filter_initialised && _mb_pending.sample) {
+			moving_base_seeded = applyMovingBaseInitialization(imu_sample_delayed.time_us);
+		}
+#endif
+
 		if (!_filter_initialised) {
 			_filter_initialised = initialiseFilter();
 
 			if (!_filter_initialised) {
+#if defined(CONFIG_EKF2_MOVING_BASE)
+				if (_mb_enabled) { _output_predictor.collectMovingBaseOutput(); }
+#endif
 				return false;
 			}
 		}
@@ -179,8 +197,14 @@ bool Ekf::update()
 		updateIMUBiasInhibit(imu_sample_delayed);
 
 		// perform state and covariance prediction for the main filter
-		predictCovariance(imu_sample_delayed);
-		predictState(imu_sample_delayed);
+		if (!moving_base_seeded) {
+			predictCovariance(imu_sample_delayed);
+			predictState(imu_sample_delayed);
+		}
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		if (!moving_base_seeded && _mb_pending.sample) { applyMovingBaseInitialization(imu_sample_delayed.time_us); }
+#endif
 
 		// control fusion of observation data
 		controlFusionModes(imu_sample_delayed);
@@ -204,7 +228,15 @@ bool Ekf::initialiseFilter()
 	initialiseCovariance();
 
 	// reset the output predictor state history to match the EKF initial values
-	_output_predictor.alignOutputFilter(_state.quat_nominal, _state.vel, _gpos);
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	if (_mb_enabled && _output_predictor.hasMovingBaseOutput(_time_delayed_us)) {
+		_output_predictor.alignMovingBaseOutput(_time_delayed_us, _state.quat_nominal, _state.vel, _gpos);
+
+	} else
+#endif
+	{
+		_output_predictor.alignOutputFilter(_state.quat_nominal, _state.vel, _gpos);
+	}
 
 	return true;
 }
@@ -586,3 +618,54 @@ void Ekf::print_status()
 
 	_output_predictor.print_status();
 }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+bool Ekf::requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const Vector3f &velocity,
+		float heading_accuracy)
+{
+	if (!_mb_enabled || _mb_initialized_sample || _mb_locked || !sample || sample != _time_delayed_us || !_imu_updated
+	    || !q.isAllFinite() || fabsf(q.norm_squared() - 1.f) > .01f || !velocity.isAllFinite()
+	    || !PX4_ISFINITE(heading_accuracy) || heading_accuracy <= 0.f || heading_accuracy > math::radians(5.f)) {
+		return false;
+	}
+
+	if (!_filter_initialised && !_output_predictor.hasMovingBaseOutput(sample)) { return false; }
+
+	_mb_pending = {sample, q, velocity, heading_accuracy};
+	return true;
+}
+
+bool Ekf::applyMovingBaseInitialization(uint64_t sample)
+{
+	if (!_mb_pending.sample || _mb_initialized_sample || _mb_locked) { return false; }
+
+	if (_mb_pending.sample != sample) {
+		_mb_pending.sample = 0; // Never apply a stale request at a later horizon.
+		return false;
+	}
+
+	const bool cold = !_filter_initialised;
+	const Quatf before = _state.quat_nominal;
+	_state.quat_nominal = _mb_pending.q.normalized();
+	_R_to_earth = Dcmf(_state.quat_nominal);
+
+	if (cold) { initialiseCovariance(); }
+
+	resetQuatCov(Vector3f(sq(.03f), sq(.03f), sq(_mb_pending.heading_accuracy)));
+	propagateQuatReset(before);
+	resetVelocityTo(_mb_pending.velocity, Vector3f(.04f, .04f, .04f));
+	_control_status.flags.tilt_align = true;
+	_control_status.flags.yaw_align = true;
+	_control_status.flags.heading_observable = true;
+	_control_status.flags.yaw_manual = true;
+	_control_status.flags.mag_heading_consistent = false;
+	_time_last_heading_fuse = sample;
+	_filter_initialised = true;
+
+	if (cold) { _output_predictor.alignMovingBaseOutput(sample, _state.quat_nominal, _state.vel, _gpos); }
+
+	_mb_initialized_sample = sample;
+	_mb_pending.sample = 0;
+	return true;
+}
+#endif // CONFIG_EKF2_MOVING_BASE

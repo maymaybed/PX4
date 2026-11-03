@@ -171,6 +171,10 @@ void LoggedTopics::add_default_topics()
 	add_optional_topic_multi("sensor_temp", 100, 4);
 	add_optional_topic_multi("rpm", 200);
 	add_topic_multi("timesync_status", 1000, 3);
+	add_optional_topic("moving_base_received", 20);
+	add_optional_topic("moving_base_status", 1000);
+	add_optional_topic("moving_base_aligned", 20);
+	add_optional_topic("moving_base_init_status", 100);
 	add_optional_topic_multi("telemetry_status", 1000, 4);
 
 	// EKF multi topics

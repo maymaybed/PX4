@@ -83,6 +83,10 @@ bool FlightTaskAuto::activate(const trajectory_setpoint_s &last_setpoint)
 	_time_last_cruise_speed_override = 0;
 	_takeoff_locked_xy.setNaN();
 	_takeoff_liftoff_z = NAN;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	_moving_base_takeoff = false;
+	_moving_base_climb_complete = false;
+#endif
 
 	return ret;
 }
@@ -95,6 +99,10 @@ void FlightTaskAuto::reActivate()
 	_position_smoothing.reset({0.f, 0.f, 0.f}, {0.f, 0.f, 0.7f}, _position);
 	_takeoff_locked_xy.setNaN();
 	_takeoff_liftoff_z = NAN;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	_moving_base_takeoff = false;
+	_moving_base_climb_complete = false;
+#endif
 }
 
 bool FlightTaskAuto::updateInitialize()
@@ -194,15 +202,62 @@ bool FlightTaskAuto::update()
 	_updateTrajConstraints();
 
 	if (_type == WaypointType::takeoff) {
-		if (_takeoff_status_sub.get().takeoff_state < takeoff_status_s::TAKEOFF_STATE_FLIGHT) {
+		const bool ramping = _takeoff_status_sub.get().takeoff_state < takeoff_status_s::TAKEOFF_STATE_FLIGHT;
+
+		if (ramping) {
 			_takeoff_liftoff_z = _position(2);
 			_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			const bool enabled = _param_mb_role.get() == 2 && _param_mb_al_en.get();
+
+			if (enabled && !_moving_base_takeoff && !force_zero_velocity_setpoint) {
+				_position_smoothing.forceSetVelocity({_velocity(0), _velocity(1), NAN});
+			}
+
+			_moving_base_takeoff = enabled;
+			_moving_base_climb_complete = false;
+#endif
 		}
 
-		if (!PX4_ISFINITE(_takeoff_liftoff_z)
-		    || (_takeoff_liftoff_z - _position(2)) < kTakeoffClimbPriorityHeight) {
+		bool preserve_horizontal_velocity = !PX4_ISFINITE(_takeoff_liftoff_z)
+						    || (_takeoff_liftoff_z - _position(2)) < kTakeoffClimbPriorityHeight;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		if (_moving_base_takeoff) {
+			if (force_zero_velocity_setpoint || (!ramping && !preserve_horizontal_velocity)) {
+				_moving_base_climb_complete = true;
+			}
+
+			// Clearance is one-way for this takeoff; altitude noise must not
+			// force the trajectory back onto measured velocity after handover.
+			preserve_horizontal_velocity = !_moving_base_climb_complete && !force_zero_velocity_setpoint;
+
+			if (preserve_horizontal_velocity) {
+				// Keep both the smoother state AND its target moving. Resetting
+				// velocity alone still plans braking toward a stationary XY target.
+				_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
+				for (unsigned i = 0; i < 2; ++i) {
+					waypoints[1](i) = _position(i);
+					waypoints[2](i) = _position(i);
+					_velocity_setpoint(i) = _velocity(i);
+				}
+			}
+		}
+#endif
+
+		// The moving-base path seeds velocity only on entry. Subsequent
+		// estimator transients must pass through the native jerk limits.
+		if (preserve_horizontal_velocity
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		    && !_moving_base_takeoff
+#endif
+		   ) {
 			_position_smoothing.forceSetVelocity({_velocity(0), _velocity(1), NAN});
 		}
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	} else {
+		_moving_base_takeoff = false;
+		_moving_base_climb_complete = false;
+#endif
 	}
 
 	PositionSmoothing::PositionSmoothingSetpoints smoothed_setpoints;

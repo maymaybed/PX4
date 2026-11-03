@@ -61,6 +61,9 @@
 #include "mavlink_command_params.hpp"
 #include "mavlink_main.h"
 #include "mavlink_receiver.h"
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+#include "moving_base/MovingBaseReceiver.hpp"
+#endif
 
 #ifdef CONFIG_DRIVERS_SERIALPASSTHROUGH
 #include <drivers/serialpassthrough/serialpassthrough.hpp>
@@ -77,6 +80,9 @@
 
 MavlinkReceiver::~MavlinkReceiver()
 {
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	delete _moving_base_receiver;
+#endif
 	delete _tune_publisher;
 	delete _px4_accel;
 	delete _px4_gyro;
@@ -449,7 +455,11 @@ MavlinkReceiver::handle_message(mavlink_message_t *msg)
 	_mavlink_log_handler.handle_message(msg);
 
 	/* handle packet with timesync component */
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	if (!handle_moving_base_message(msg)) { _mavlink_timesync.handle_message(msg); }
+#else
 	_mavlink_timesync.handle_message(msg);
+#endif
 
 	/* handle packet with parent object */
 	_mavlink.handle_message(msg);
@@ -3917,6 +3927,10 @@ MavlinkReceiver::run()
 
 		const hrt_abstime t = hrt_absolute_time();
 
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+		poll_moving_base(t);
+#endif
+
 		CheckHeartbeats(t);
 
 		if (t - last_send_update > timeout * 1000) {
@@ -4161,3 +4175,64 @@ void MavlinkReceiver::stop()
 	_should_exit.store(true);
 	pthread_join(_thread, nullptr);
 }
+
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+void MavlinkReceiver::configure_moving_base(uint8_t sys, uint8_t comp, uint64_t timeout)
+{
+	// 仅在sender启动阶段、receiver线程启动前分配；普通角色不构造订阅/发布者。
+	if (!_moving_base_receiver) { _moving_base_receiver = new MovingBaseReceiver(sys, comp, timeout); }
+}
+
+void MavlinkReceiver::moving_base_timesync_request(uint64_t token)
+{
+	// sender/receiver共享pending token，由既有递归send锁保护。
+	_mavlink.lock_send();
+	if (_moving_base_receiver) { _moving_base_receiver->request(token); }
+	_mavlink.unlock_send();
+}
+
+bool MavlinkReceiver::handle_moving_base_message(const mavlink_message_t *msg)
+{
+	if (!_moving_base_receiver || (msg->msgid != MAVLINK_MSG_ID_MOVING_BASE_REFERENCE && msg->msgid != MAVLINK_MSG_ID_TIMESYNC)) { return false; }
+	_mavlink.lock_send();
+	const uint64_t now = hrt_absolute_time();
+	if (!_mavlink.moving_base_receiver_enabled()) {
+		_moving_base_receiver->poll(now, false);
+		_mavlink.unlock_send(); return false;
+	}
+	bool suppress_timesync = false;
+	if (msg->msgid == MAVLINK_MSG_ID_MOVING_BASE_REFERENCE) {
+		mavlink_moving_base_reference_t m{};
+		mavlink_msg_moving_base_reference_decode(msg, &m);
+		moving_base::Reference r{};
+		r.publication = m.time_boot_us; r.attitude = m.attitude_sample_us; r.velocity = m.velocity_sample_us; r.angular = m.angular_velocity_sample_us;
+		std::memcpy(r.q, m.q, sizeof(r.q)); std::memcpy(r.v, m.velocity, sizeof(r.v)); std::memcpy(r.w, m.angular_velocity, sizeof(r.w));
+		r.version = m.protocol_version; r.flags = m.validity_flags; r.quat_reset = m.quat_reset_counter;
+		r.vxy_reset = m.vxy_reset_counter; r.vz_reset = m.vz_reset_counter; r.estimator = m.estimator_instance;
+		_moving_base_receiver->receive(msg->sysid, msg->compid, r, now);
+	} else if (msg->msgid == MAVLINK_MSG_ID_TIMESYNC) {
+		mavlink_timesync_t m{}; mavlink_msg_timesync_decode(msg, &m);
+		const bool addressed = (m.target_system == 0 || m.target_system == mavlink_system.sysid)
+				       && (m.target_component == 0 || m.target_component == mavlink_system.compid);
+		const bool trusted = addressed && _moving_base_receiver->source(msg->sysid, msg->compid);
+		// Ordinary peers may request our timestamp on this shared transport.
+		// Only matched car replies may update this dedicated instance's clock.
+		// The native handler does not check targets, so keep wrong targets out.
+		suppress_timesync = !addressed || (m.tc1 != 0 && !trusted);
+		if (!trusted && m.tc1 != 0) { _moving_base_receiver->reject_sync(); }
+		if (trusted && m.tc1 != 0) {
+			suppress_timesync = !_moving_base_receiver->sync(msg->sysid, msg->compid, m.tc1, m.ts1, now);
+		}
+	}
+	_mavlink.unlock_send(); return suppress_timesync;
+}
+
+void MavlinkReceiver::poll_moving_base(uint64_t now)
+{
+	if (_moving_base_receiver) {
+		_mavlink.lock_send();
+		_moving_base_receiver->poll(now, _mavlink.moving_base_receiver_enabled());
+		_mavlink.unlock_send();
+	}
+}
+#endif

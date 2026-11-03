@@ -146,10 +146,17 @@ enum class TargetAbsoluteSensorCapability : uint8_t {
 #endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 
 class Mavlink;
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+class MovingBaseReceiver;
+#endif
 
 class MavlinkReceiver : public ModuleParams
 {
 public:
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	void configure_moving_base(uint8_t sys, uint8_t comp, uint64_t timeout);
+	void moving_base_timesync_request(uint64_t token);
+#endif
 	MavlinkReceiver(Mavlink &parent);
 	~MavlinkReceiver() override;
 
@@ -298,6 +305,11 @@ private:
 	MavlinkMissionManager		_mission_manager;
 	MavlinkParametersManager	_parameters_manager;
 	MavlinkTimesync			_mavlink_timesync;
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	MovingBaseReceiver *_moving_base_receiver{nullptr};
+	bool handle_moving_base_message(const mavlink_message_t *msg);
+	void poll_moving_base(uint64_t now);
+#endif
 	MavlinkStatustextHandler	_mavlink_statustext_handler;
 
 	mavlink_status_t		_status{}; ///< receiver status, used for mavlink_parse_char()

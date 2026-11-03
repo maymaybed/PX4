@@ -107,3 +107,81 @@ parameters:
             unit: ms
             default: 200
             reboot_required: true
+
+        MB_LEV_X:
+            description:
+                short: 车载参考点至机载IMU的前向杆臂
+                long: |
+                    从车载参考速度对应点指向机载IMU，表达在车载FRD坐标系，单位米。
+                    X前正、Y右正、Z下正；机载IMU较高时Z为负。
+                    仅角色2在时间对齐后补偿参考速度，不改变原始接收数据或导航EKF。
+                    三轴全零保留原行为。手动测量与离线标定使用相同参数，修改后重启生效。
+            type: float
+            min: -20
+            max: 20
+            unit: m
+            decimal: 4
+            default: 0.0
+            reboot_required: true
+
+        MB_LEV_Y:
+            description:
+                short: 车载参考点至机载IMU的右向杆臂
+                long: |
+                    从车载参考速度对应点指向机载IMU，表达在车载FRD坐标系，单位米。
+                    X前正、Y右正、Z下正；机载IMU较高时Z为负。
+                    仅角色2在时间对齐后补偿参考速度，不改变原始接收数据或导航EKF。
+                    三轴全零保留原行为。手动测量与离线标定使用相同参数，修改后重启生效。
+            type: float
+            min: -20
+            max: 20
+            unit: m
+            decimal: 4
+            default: 0.0
+            reboot_required: true
+
+        MB_LEV_Z:
+            description:
+                short: 车载参考点至机载IMU的下向杆臂
+                long: |
+                    从车载参考速度对应点指向机载IMU，表达在车载FRD坐标系，单位米。
+                    X前正、Y右正、Z下正；机载IMU较高时Z为负。
+                    仅角色2在时间对齐后补偿参考速度，不改变原始接收数据或导航EKF。
+                    三轴全零保留原行为。手动测量与离线标定使用相同参数，修改后重启生效。
+            type: float
+            min: -20
+            max: 20
+            unit: m
+            decimal: 4
+            default: 0.0
+            reboot_required: true
+
+        MB_AL_EN:
+            description:
+                short: 启用动平台六维初始化
+                long: |
+                    仅MB_ROLE=2使用，支持原生单/多EKF。默认关闭。
+                    只对绑定主实例一次初始化，备用实例保持原生融合。
+                    注入后地面主实例切换会撤销就绪，须重新执行地面对准。
+                    需要车机安装平面平行、有效车载姿态与杆臂补偿速度及机载双天线机体航向。
+                    正式车载默认以GPS/GNSS提供位置和三维速度，兼容单天线加合格磁航向或双天线合格航向。
+                    单天线定位不能代替静止机体航向；无GPS只用于台架部分功能测试，不保证完整六维起飞条件。
+                    仅地面未解锁时一次初始化，滤波与受保护直通均须独立复核及原生起飞检查。
+                    注入后失败不能通过关闭此参数解除，须地面重启飞控。
+                    不改变遥控器、空中模式或失效动作。不提供空中车载参考融合。
+            type: boolean
+            default: false
+            reboot_required: true
+        MB_AL_BUDGET:
+            description:
+                short: 额外六维对准计算预算
+                long: |
+                    单次额外对准滤波处理的时间预算，不是主导航EKF预算。
+                    超时或数值故障时使用同一有效性检查后的直通候选并报告警告。
+                    直通仍须主EKF接纳、独立复核和原生起飞检查。
+            type: int32
+            min: 1
+            max: 2000
+            unit: us
+            default: 300
+            reboot_required: true

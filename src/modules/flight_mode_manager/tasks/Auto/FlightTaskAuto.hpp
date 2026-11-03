@@ -145,6 +145,10 @@ protected:
 	bool _want_takeoff{false};
 
 	DEFINE_PARAMETERS_CUSTOM_PARENT(FlightTask,
+#if defined(CONFIG_EKF2_MOVING_BASE)
+					(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+					(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
+#endif
 					(ParamFloat<px4::params::MPC_XY_CRUISE>) _param_mpc_xy_cruise,
 					(ParamFloat<px4::params::NAV_MC_ALT_RAD>)
 					_param_nav_mc_alt_rad, //vertical acceptance radius at which waypoints are updated
@@ -175,6 +179,10 @@ protected:
 private:
 	matrix::Vector2f _lock_position_xy{NAN, NAN}; /**< if no valid triplet is received, lock positition to current position */
 	matrix::Vector2f _takeoff_locked_xy{NAN, NAN}; /**< lift-off XY tracked during the takeoff ramp and frozen at FLIGHT to keep the climb vertical */
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	bool _moving_base_takeoff{false}; ///< Latched during the ground takeoff ramp.
+	bool _moving_base_climb_complete{false}; ///< No re-entry on height noise after clearance.
+#endif
 	float _takeoff_liftoff_z{NAN}; /**< lift-off altitude (NED z), frozen at FLIGHT */
 	bool _yaw_lock{false}; /**< if within acceptance radius, lock yaw to current yaw */
 

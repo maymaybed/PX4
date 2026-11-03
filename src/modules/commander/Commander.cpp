@@ -2060,6 +2060,9 @@ void Commander::run()
 
 			perf_end(_preflight_check_perf);
 			checkAndInformReadyForTakeoff();
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			informMovingBaseProgress();
+#endif
 
 			// Arm automatically on boot once preflight checks pass
 			// _arm_on_boot_done prevents re-arming after disarming
@@ -2572,6 +2575,111 @@ bool Commander::handleModeIntentionAndFailsafe()
 	       prev_failsafe_action != _failsafe.selectedAction() ||
 	       prev_failsafe_defer_state != _vehicle_status.failsafe_defer_state;
 }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+void Commander::informMovingBaseProgress()
+{
+	const bool enabled = _param_mb_al_en.get() && _param_mb_role.get() == 2;
+
+	if (!enabled && !_mb_notice_active) { return; }
+
+	moving_base_status_s status{};
+	const bool have = _mb_init_sub.copy(&status);
+	_mb_notice_active |= have && status.injected;
+	const hrt_abstime now = hrt_absolute_time();
+	const bool fresh = have && status.timestamp && now >= status.timestamp && now - status.timestamp < 500_ms
+			   && status.timestamp_sample && now >= status.timestamp_sample && now - status.timestamp_sample < 500_ms;
+	using State = MovingBaseTakeoffReminder::State;
+	State state = State::Waiting;
+
+	const bool just_armed = _mb_reminder.arming_transition(isArmed());
+
+	if (isArmed()) {
+		// A moving platform can make the native land detector report airborne
+		// immediately. Always announce arming before the native flight state.
+		state = just_armed || _vehicle_land_detected.landed ? State::Armed : State::Flying;
+
+	} else if (have && status.stage == 6 && status.injected) {
+		state = State::Realign;
+
+	} else if (enabled && fresh && status.ready && status.injected) {
+		// These are the complete native health results, including ownership and
+		// the moving-base gate, not just the alignment module's Ready bit.
+		const bool can_arm = _health_and_arming_checks.canArm(_vehicle_status.nav_state);
+		state = can_arm && _health_and_arming_checks.canArm(vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF) ? State::TakeoffReady :
+			can_arm ? State::ManualReady : State::AlignedBlocked;
+	}
+
+	if (!_mb_reminder.update(now, state)) { return; }
+
+	switch (state) {
+	case State::AlignedBlocked:
+		/* EVENT
+		 * @description Moving-base alignment passed, but native preflight checks still prevent arming.
+		 */
+		events::send(events::ID("mb_aligned_preflight_pending"), events::Log::Info, "Moving-base aligned; resolve remaining preflight checks");
+		mavlink_log_info(&_mavlink_log_pub, "MB aligned; resolve remaining preflight checks");
+		break;
+
+	case State::ManualReady:
+		/* EVENT
+		 * @description Current mode can arm. Automatic takeoff requirements have not all passed. No command is sent.
+		 */
+		events::send(events::ID("mb_manual_arm_ready"), events::Log::Info, "Moving-base verified; manual arming ready, check takeoff requirements");
+		mavlink_log_info(&_mavlink_log_pub, "MB verified: manual arming ready; check takeoff");
+		break;
+
+	case State::TakeoffReady:
+		/* EVENT
+		 * @description Alignment and native takeoff checks passed. Confirm the surroundings, then arm and take off using normal controls.
+		 */
+		events::send(events::ID("mb_takeoff_ready"), events::Log::Info, "Moving-base verified; takeoff checks passed, arm manually");
+		mavlink_log_info(&_mavlink_log_pub, "MB verified: arm manually; takeoff checks passed");
+		break;
+
+	case State::Armed:
+		/* EVENT
+		 * @description Initialization injection is stopped. Takeoff remains under normal operator controls.
+		 */
+		events::send(events::ID("mb_armed_init_locked"), events::Log::Info, "Moving-base initialization locked; use normal takeoff controls");
+		mavlink_log_info(&_mavlink_log_pub, "MB init locked; use normal takeoff controls");
+		break;
+
+	case State::Flying:
+		/* EVENT
+		 * @description Native land detection reports not landed. This is not independent proof of release from a moving platform. Native EKF and failsafes remain active; initialization does not write states in flight.
+		 */
+		events::send(events::ID("mb_flying_native_ekf"), events::Log::Info, "Moving-base flight: native EKF, initialization injection stopped");
+		mavlink_log_info(&_mavlink_log_pub, "MB flight: native EKF; init injection stopped");
+		break;
+
+	case State::Realign:
+		/* EVENT
+		 * @description A completed flight locks this initialization session. Restart the ground alignment process before another arming attempt.
+		 */
+		events::send(events::ID("mb_realign_after_disarm"), events::Log::Warning, "Moving-base: restart ground alignment before next arming");
+		mavlink_log_warning(&_mavlink_log_pub, "MB: restart ground alignment before next arm");
+		break;
+
+	case State::Waiting:
+		/* EVENT
+		 * @description Previous readiness was revoked. Keep disarmed and resolve the initialization or verification fault.
+		 */
+		events::send(events::ID("mb_readiness_lost"), events::Log::Warning, "Moving-base readiness lost; keep disarmed and realign on the ground");
+		mavlink_log_warning(&_mavlink_log_pub, "MB readiness lost; do not arm; realign on ground");
+		break;
+	}
+	if (status.direct_warning && status.injected_sample && _mb_direct_warned_sample != status.injected_sample
+	    && (state == State::AlignedBlocked || state == State::ManualReady || state == State::TakeoffReady)) {
+		_mb_direct_warned_sample = status.injected_sample;
+		/* EVENT
+		 * @description The extra alignment filter was bypassed. Shared independent verification passed, but review the warning before manual arming.
+		 */
+		events::send(events::ID("mb_direct_fallback_notice"), events::Log::Warning, "Moving-base direct fallback verified; review before arming");
+		mavlink_log_warning(&_mavlink_log_pub, "MB direct fallback verified; review before arming");
+	}
+}
+#endif
 
 void Commander::checkAndInformReadyForTakeoff()
 {

@@ -95,6 +95,22 @@ public:
 	// should be called every time new data is pushed into the filter
 	bool update();
 
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	// Queue a one-shot reset for the exact next delayed IMU sample. The wrapper
+	// additionally checks unarmed/landed state and independently verifies results.
+	bool requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const Vector3f &velocity,
+					     float heading_accuracy);
+	uint64_t movingBaseInitializedSample() const { return _mb_initialized_sample; }
+	bool movingBaseImuReady() const { return _imu_updated; }
+	void enableMovingBaseInitialization(bool enabled)
+	{
+		_mb_enabled = enabled;
+
+		if (!enabled) { _mb_pending.sample = 0; }
+	}
+	void lockMovingBaseInitialization() { _mb_locked = true; _mb_pending.sample = 0; }
+#endif
+
 	const StateSample &state() const { return _state; }
 
 #if defined(CONFIG_EKF2_BAROMETER)
@@ -474,6 +490,19 @@ public:
 	friend class AgpSource;
 
 private:
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	bool applyMovingBaseInitialization(uint64_t sample);
+	struct {
+		uint64_t sample{};
+		Quatf q{};
+		Vector3f velocity{};
+		float heading_accuracy{};
+	} _mb_pending{};
+	uint64_t _mb_initialized_sample{};
+	bool _mb_locked{};
+	bool _mb_enabled{};
+#endif
 
 	friend class ExternalVisionVel;
 	friend class EvVelBodyFrameFrd;

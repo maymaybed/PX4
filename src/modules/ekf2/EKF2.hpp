@@ -42,6 +42,10 @@
 #define EKF2_HPP
 
 #include "EKF/ekf.h"
+#if defined(CONFIG_EKF2_MOVING_BASE)
+# include "moving_base/MovingBaseInitializer.hpp"
+# include <uORB/topics/estimator_selector_status.h>
+#endif
 
 #include "EKF2Selector.hpp"
 #include "mathlib/math/filter/AlphaFilter.hpp"
@@ -279,6 +283,14 @@ private:
 	const bool _replay_mode{false};			///< true when we use replay data from a log
 	const bool _multi_mode;
 	int _instance{0};
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	bool _mb_participated{false};
+	bool _mb_diagnostics_only{false};
+	hrt_abstime _mb_diagnostics_last{};
+	hrt_abstime _mb_bootstrap_status_last{};
+	uORB::Subscription _mb_selector_sub{ORB_ID(estimator_selector_status)};
+	estimator_selector_status_s _mb_selector{};
+#endif
 
 	px4::atomic_bool _task_should_exit{false};
 
@@ -523,6 +535,13 @@ private:
 	FusionControl &_fc;
 
 	DEFINE_PARAMETERS(
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
+		(ParamInt<px4::params::MB_AL_BUDGET>) _param_mb_al_budget,
+		(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+		(ParamInt<px4::params::MB_SRC_SYS>) _param_mb_src_sys,
+		(ParamInt<px4::params::MB_SRC_COMP>) _param_mb_src_comp,
+#endif
 		(ParamBool<px4::params::EKF2_LOG_VERBOSE>) _param_ekf2_log_verbose,
 		(ParamExtInt<px4::params::EKF2_PREDICT_US>) _param_ekf2_predict_us,
 		(ParamExtFloat<px4::params::EKF2_DELAY_MAX>) _param_ekf2_delay_max,

@@ -49,6 +49,6 @@ fi
 if param compare -s MB_ROLE 2
 then
 	# 机载接收端：公共配置与可信参考来源、接收超时。
-	param touch MB_MAV_INST MB_TS_RATE MB_SRC_SYS MB_SRC_COMP MB_REF_TMO
+	param touch MB_MAV_INST MB_TS_RATE MB_SRC_SYS MB_SRC_COMP MB_REF_TMO MB_LEV_X MB_LEV_Y MB_LEV_Z
 fi
 # 两次角色查询会标记MB_ROLE；关闭或非法角色不展开其他配置。

@@ -252,6 +252,10 @@ private:
 	uORB::Publication<wind_s>             _wind_pub{ORB_ID(wind)};
 
 	DEFINE_PARAMETERS(
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
+		(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+#endif
 		(ParamFloat<px4::params::EKF2_SEL_ERR_RED>) _param_ekf2_sel_err_red,
 		(ParamFloat<px4::params::EKF2_SEL_IMU_RAT>) _param_ekf2_sel_imu_angle_rate,
 		(ParamFloat<px4::params::EKF2_SEL_IMU_ANG>) _param_ekf2_sel_imu_angle,

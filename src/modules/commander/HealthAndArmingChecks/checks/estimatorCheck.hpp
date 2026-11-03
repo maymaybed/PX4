@@ -45,6 +45,10 @@
 #include <uORB/topics/vehicle_local_position.h>
 #include <uORB/topics/vehicle_global_position.h>
 #include <uORB/topics/sensor_gps.h>
+#if defined(CONFIG_EKF2_MOVING_BASE)
+# include <uORB/topics/moving_base_status.h>
+# include <uORB/topics/sensor_selection.h>
+#endif
 
 #include <lib/hysteresis/hysteresis.h>
 
@@ -59,6 +63,12 @@ public:
 	void checkAndReport(const Context &context, Report &reporter) override;
 
 private:
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	void checkMovingBase(const Context &context, Report &reporter);
+	uORB::Subscription _moving_base_init_sub{ORB_ID(moving_base_init_status)};
+	uORB::Subscription _mb_sensor_selection_sub{ORB_ID(sensor_selection)};
+	bool _moving_base_injected{false}; // Survives parameter disable and EKF task restart until board reboot.
+#endif
 	enum class GnssArmingCheck : uint8_t {
 		DenyArming = 0,
 		WarningOnly = 1,
@@ -114,6 +124,10 @@ private:
 	bool _nav_failure_imminent_warned{false};
 
 	DEFINE_PARAMETERS_CUSTOM_PARENT(HealthAndArmingCheckBase,
+#if defined(CONFIG_EKF2_MOVING_BASE)
+					(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
+					(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+#endif
 					(ParamInt<px4::params::SENS_IMU_MODE>) _param_sens_imu_mode,
 					(ParamInt<px4::params::COM_ARM_MAG_STR>) _param_com_arm_mag_str,
 					(ParamInt<px4::params::COM_ARM_WO_GPS>) _param_com_arm_wo_gps,

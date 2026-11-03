@@ -330,6 +330,8 @@ public:
 	int get_moving_base_config_instance() const { return _moving_base_config_instance; }
 	// 推流热路径仅读缓存；启动和既有参数更新路径负责刷新。
 	bool moving_base_transmitter_enabled() const { return _moving_base_transmitter_enabled; }
+	bool moving_base_receiver_enabled() const { return _moving_base_receiver_enabled.load(); }
+	void moving_base_timesync_request(uint64_t token);
 	int32_t moving_base_imu_mode() const { return _moving_base_imu_mode; }
 
 	/**
@@ -526,7 +528,9 @@ private:
 	int			_instance_id{-1};
 	int _moving_base_config_instance{-1};
 	bool _moving_base_transmitter_enabled{false};
-	void update_moving_base_transmitter();
+	px4::atomic_bool _moving_base_receiver_enabled{false};
+	int32_t _moving_base_receiver_timesync_rate{0};
+	void update_moving_base_roles();
 	param_t _moving_base_role_param{PARAM_INVALID};
 	param_t _moving_base_instance_param{PARAM_INVALID};
 	param_t _moving_base_imu_mode_param{PARAM_INVALID};

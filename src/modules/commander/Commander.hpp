@@ -43,6 +43,10 @@
 #include "Safety.hpp"
 #include "UserModeIntention.hpp"
 #include "worker_thread.hpp"
+#if defined(CONFIG_EKF2_MOVING_BASE)
+# include "../ekf2/moving_base/MovingBaseAlignment.hpp"
+# include <uORB/topics/moving_base_status.h>
+#endif
 
 #include <lib/hysteresis/hysteresis.h>
 #include <lib/mathlib/mathlib.h>
@@ -204,6 +208,13 @@ private:
 	void updateParameters();
 
 	void checkAndInformReadyForTakeoff();
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	void informMovingBaseProgress();
+	uORB::Subscription _mb_init_sub{ORB_ID(moving_base_init_status)};
+	MovingBaseTakeoffReminder _mb_reminder;
+	bool _mb_notice_active{false};
+	uint64_t _mb_direct_warned_sample{};
+#endif
 
 	void handleCommandsFromModeExecutors();
 
@@ -337,6 +348,10 @@ private:
 	param_t _param_rc_map_fltmode{PARAM_INVALID};
 
 	DEFINE_PARAMETERS(
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
+		(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+#endif
 		(ParamFloat<px4::params::COM_DISARM_LAND>)  _param_com_disarm_land,
 		(ParamFloat<px4::params::COM_DISARM_PRFLT>) _param_com_disarm_prflt,
 		(ParamInt<px4::params::COM_DL_LOSS_T>)      _param_com_dl_loss_t,
