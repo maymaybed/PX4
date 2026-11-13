@@ -4,6 +4,7 @@
  ****************************************************************************/
 #pragma once
 
+#include "MovingBaseAlignment.hpp"
 #include <matrix/matrix/math.hpp>
 #include <cmath>
 #include <cstdint>
@@ -35,8 +36,7 @@ public:
 	{
 		_healthy = false;
 
-		if (!valid(observation) || !std::isfinite(heading_accuracy)
-		    || heading_accuracy <= 0.f || heading_accuracy > .08726646f) { return false; }
+		if (!valid(observation) || !validHeadingUncertainty(heading_accuracy)) { return false; }
 
 		_state = observation;
 		_state.q.normalize();
@@ -81,7 +81,7 @@ public:
 	bool correct(const State &observation, float heading_accuracy)
 	{
 		if (!_healthy || !valid(observation) || observation.sample != _state.sample
-		    || !std::isfinite(heading_accuracy) || heading_accuracy <= 0.f || heading_accuracy > .08726646f) {
+		    || !validHeadingUncertainty(heading_accuracy)) {
 			_healthy = false;
 			return false;
 		}

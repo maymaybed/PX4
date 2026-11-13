@@ -1604,6 +1604,8 @@ Mavlink::update_radio_status(const radio_status_s &radio_status)
 	pthread_mutex_unlock(&_radio_status_mutex);
 }
 
+// 角色与链路启用判据的唯一计算入口：启动和参数更新时刷新缓存。
+// 流创建、大小计算及逐帧发送只读取缓存，不重复查询MB_参数。
 void Mavlink::update_moving_base_roles()
 {
 	_moving_base_transmitter_enabled = false;
@@ -1658,9 +1660,9 @@ void Mavlink::configure_moving_base_streams()
 		return;
 	}
 
-	int32_t timesync_rate = 0;
-	if (param_get(param_find("MB_TS_RATE"), &timesync_rate) != 0 || timesync_rate < 1 || timesync_rate > 20) { PX4_WARN("invalid moving base stream rates"); return; }
 	if (moving_base_receiver_enabled()) {
+		int32_t timesync_rate = 0;
+		if (param_get(param_find("MB_TS_RATE"), &timesync_rate) != 0 || timesync_rate < 1 || timesync_rate > 20) { PX4_WARN("invalid moving base stream rates"); return; }
 		int32_t sys = 0, comp = 0, timeout = 0;
 		if (param_get(param_find("MB_SRC_SYS"), &sys) != 0 || param_get(param_find("MB_SRC_COMP"), &comp) != 0
 		    || param_get(param_find("MB_REF_TMO"), &timeout) != 0 || sys < 1 || sys > 255 || comp < 1 || comp > 255
@@ -1668,14 +1670,19 @@ void Mavlink::configure_moving_base_streams()
 			PX4_WARN("invalid moving base receiver configuration");
 			_moving_base_receiver_enabled.store(false); return;
 		}
+		_moving_base_source_system = sys;
+		_moving_base_source_component = comp;
 		_receiver.configure_moving_base(sys, comp, uint64_t(timeout) * 1000);
 		_moving_base_receiver_timesync_rate = timesync_rate;
 		configure_stream("TIMESYNC", timesync_rate);
+		configure_stream("MOVING_BASE_REPORT", 1.f);
 		return;
 	}
 	int32_t reference_rate = 0;
 	if (param_get(param_find("MB_REF_RATE"), &reference_rate) != 0 || reference_rate < 1 || reference_rate > 100) { PX4_WARN("invalid moving base stream rates"); return; }
-	if (configure_stream("MOVING_BASE_REFERENCE", reference_rate) == 0) { configure_stream("TIMESYNC", timesync_rate); }
+	// 车载参考只广播一次，不逐机复制。时间同步由各机载独立发起，车载原生处理器定向应答。
+	// 不启动车载主动同步，避免把多台机载的不同启动时钟融合成一个偏移估计。
+	configure_stream("MOVING_BASE_REFERENCE", reference_rate);
 
 #endif
 }

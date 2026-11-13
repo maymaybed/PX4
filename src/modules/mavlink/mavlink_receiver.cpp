@@ -4193,7 +4193,38 @@ void MavlinkReceiver::moving_base_timesync_request(uint64_t token)
 
 bool MavlinkReceiver::handle_moving_base_message(const mavlink_message_t *msg)
 {
-	if (!_moving_base_receiver || (msg->msgid != MAVLINK_MSG_ID_MOVING_BASE_REFERENCE && msg->msgid != MAVLINK_MSG_ID_TIMESYNC)) { return false; }
+	if (msg->msgid == MAVLINK_MSG_ID_MOVING_BASE_REPORT) {
+		// 无机载白名单：仅在车载专用链路展示发给本车的通知，不写估计器或解锁状态。
+		if (_mavlink.moving_base_transmitter_enabled()) {
+			mavlink_moving_base_report_t report{};
+			mavlink_msg_moving_base_report_decode(msg, &report);
+			if (report.target_system == mavlink_system.sysid && report.target_component == mavlink_system.compid
+			    && report.protocol_version == 1 && report.time_boot_us && msg->sysid != 0 && msg->sysid != mavlink_system.sysid
+			    && (report.stage <= 6 || report.stage == 255) && !(report.flags & ~15)) {
+				const char *state = (report.flags & 8) ? "armed" : !(report.flags & 1) ? "status unavailable"
+						    : (report.flags & 6) == 6 ? "verified; preflight passed"
+						    : (report.flags & 2) ? "aligned; preflight pending" : "initialization pending";
+				char text[100];
+				snprintf(text, sizeof(text), "MB aircraft %u/%u: %s (stage %u reason %u)",
+					 unsigned(msg->sysid), unsigned(msg->compid), state, unsigned(report.stage), unsigned(report.reason));
+				_mavlink.send_statustext_info(text);
+			}
+		}
+		return true;
+	}
+	if (msg->msgid != MAVLINK_MSG_ID_MOVING_BASE_REFERENCE && msg->msgid != MAVLINK_MSG_ID_TIMESYNC) { return false; }
+	mavlink_timesync_t timesync{};
+	if (msg->msgid == MAVLINK_MSG_ID_TIMESYNC
+	    && (_mavlink.moving_base_transmitter_enabled() || _mavlink.moving_base_receiver_enabled())) {
+		mavlink_msg_timesync_decode(msg, &timesync);
+		const bool addressed = (timesync.target_system == 0 || timesync.target_system == mavlink_system.sysid)
+				       && (timesync.target_component == 0 || timesync.target_component == mavlink_system.compid);
+		// 广播介质上，别机定向包直接忽略，不污染本机同步状态或拒绝计数。
+		if (!addressed) { return true; }
+		// 车载只响应请求，不消费任何机载时钟应答；应答目标由原生处理器按请求源设置。
+		if (_mavlink.moving_base_transmitter_enabled()) { return timesync.tc1 != 0; }
+	}
+	if (!_moving_base_receiver) { return false; }
 	_mavlink.lock_send();
 	const uint64_t now = hrt_absolute_time();
 	if (!_mavlink.moving_base_receiver_enabled()) {
@@ -4211,15 +4242,12 @@ bool MavlinkReceiver::handle_moving_base_message(const mavlink_message_t *msg)
 		r.vxy_reset = m.vxy_reset_counter; r.vz_reset = m.vz_reset_counter; r.estimator = m.estimator_instance;
 		_moving_base_receiver->receive(msg->sysid, msg->compid, r, now);
 	} else if (msg->msgid == MAVLINK_MSG_ID_TIMESYNC) {
-		mavlink_timesync_t m{}; mavlink_msg_timesync_decode(msg, &m);
-		const bool addressed = (m.target_system == 0 || m.target_system == mavlink_system.sysid)
-				       && (m.target_component == 0 || m.target_component == mavlink_system.compid);
-		const bool trusted = addressed && _moving_base_receiver->source(msg->sysid, msg->compid);
-		// Ordinary peers may request our timestamp on this shared transport.
-		// Only matched car replies may update this dedicated instance's clock.
-		// The native handler does not check targets, so keep wrong targets out.
-		suppress_timesync = !addressed || (m.tc1 != 0 && !trusted);
-		if (!trusted && m.tc1 != 0) { _moving_base_receiver->reject_sync(); }
+		const auto &m = timesync;
+		const bool trusted = _moving_base_receiver->source(msg->sysid, msg->compid);
+		// 仅配置车载的应答且命中本机请求token，才能更新本机时钟。
+		// 普通对端发给本机的请求仍由原生处理器应答。
+		suppress_timesync = m.tc1 != 0 && !trusted;
+		if (!trusted && m.tc1 != 0) { _moving_base_receiver->reject_sync(now); }
 		if (trusted && m.tc1 != 0) {
 			suppress_timesync = !_moving_base_receiver->sync(msg->sysid, msg->compid, m.tc1, m.ts1, now);
 		}

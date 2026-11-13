@@ -21,5 +21,16 @@
       <field type="uint8_t" name="vz_reset_counter">Vertical velocity reset counter, modulo 256.</field>
       <field type="uint8_t" name="estimator_instance">Selected estimator instance; 255 if unknown.</field>
     </message>
+    <!-- 机载独立检查结果回报：仅通知，不是车载授权，不得作为解锁指令。 -->
+    <message id="60051" name="MOVING_BASE_REPORT">
+      <description>Aircraft initialization and native preflight status notification. No arming authority. Header source identifies aircraft. Arrival time is local receipt time; remote boot time must not be treated as local freshness.</description>
+      <field type="uint64_t" name="time_boot_us" units="us">Aircraft report time in its own boot clock.</field>
+      <field type="uint8_t" name="target_system">Configured car system ID.</field>
+      <field type="uint8_t" name="target_component">Configured car component ID.</field>
+      <field type="uint8_t" name="protocol_version">Must be 1.</field>
+      <field type="uint8_t" name="stage">Initialization stage 0 disabled, 1 collecting, 2 candidate, 3 verifying, 4 ready, 5 failed, 6 armed locked; 255 unavailable.</field>
+      <field type="uint8_t" name="reason">Initialization reason code; 255 if status unavailable.</field>
+      <field type="uint8_t" name="flags">Bitmask: 1 fresh initialization status, 2 alignment ready, 4 fresh native preflight checks pass, 8 armed. Informational only.</field>
+    </message>
   </messages>
 </mavlink>

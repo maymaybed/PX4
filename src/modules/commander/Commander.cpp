@@ -2585,10 +2585,26 @@ void Commander::informMovingBaseProgress()
 
 	moving_base_status_s status{};
 	const bool have = _mb_init_sub.copy(&status);
-	_mb_notice_active |= have && status.injected;
+	_mb_notice_active |= have && (status.injected || status.any_injected);
 	const hrt_abstime now = hrt_absolute_time();
 	const bool fresh = have && status.timestamp && now >= status.timestamp && now - status.timestamp < 500_ms
 			   && status.timestamp_sample && now >= status.timestamp_sample && now - status.timestamp_sample < 500_ms;
+	bool selected_status = false;
+	if (_param_sens_imu_mode.get() == 0) {
+		estimator_selector_status_s selector{};
+		selected_status = have && _mb_selector_sub.copy(&selector) && selector.timestamp && now >= selector.timestamp
+			&& now - selector.timestamp < 2_s && moving_base::initializationMatchesPrimary(status, selector);
+	} else if (_param_sens_imu_mode.get() == 1) {
+		sensor_selection_s sensor{};
+		selected_status = have && _mb_sensor_sub.copy(&sensor) && !status.multi_mode && status.estimator_instance == 0
+			&& status.gyro_device_id && status.gyro_device_id == sensor.gyro_device_id;
+	}
+	if (enabled && !selected_status) {
+		// 切换只等待新主实例自己的状态，不把正常选择器切换当作IMU身份故障。
+		status.ready = status.heading_fallback = false;
+		status.stage = 1;
+		status.reason = static_cast<uint8_t>(moving_base::AlignmentGuard::Reason::PrimaryPending);
+	}
 	using State = MovingBaseTakeoffReminder::State;
 	State state = State::Waiting;
 
@@ -2608,6 +2624,35 @@ void Commander::informMovingBaseProgress()
 		const bool can_arm = _health_and_arming_checks.canArm(_vehicle_status.nav_state);
 		state = can_arm && _health_and_arming_checks.canArm(vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF) ? State::TakeoffReady :
 			can_arm ? State::ManualReady : State::AlignedBlocked;
+	}
+
+	// 每种原因在本次启动仅通知一次，原因来回切换也不刷屏；不在IMU/推流热路径打印。
+	const uint32_t reason_bit = uint32_t(1) << (status.reason & 31);
+	const bool waiting_notice = status.stage != 5 && moving_base::initializationIsWaiting(status.reason, status.last_reference != 0);
+	uint32_t &notified = waiting_notice ? _mb_waiting_notified[status.reason >> 5] : _mb_reason_notified[status.reason >> 5];
+	if (!isArmed() && enabled && have && state == State::Waiting
+	    && !(notified & reason_bit) && now - _mb_reason_notice_time >= 1_s) {
+		if (status.stage == 5) {
+			mavlink_log_warning(&_mavlink_log_pub, "MB %s latched: %s", moving_base::initializationCategoryText(status.reason), moving_base::initializationReasonText(status.reason));
+		} else if (waiting_notice) {
+			mavlink_log_info(&_mavlink_log_pub, "MB waiting: %s", moving_base::initializationReasonText(status.reason));
+		} else if (status.reason == 0) {
+			mavlink_log_info(&_mavlink_log_pub, "MB progress: %s", moving_base::initializationReasonText(status.reason));
+		} else {
+			mavlink_log_warning(&_mavlink_log_pub, "MB %s: %s", moving_base::initializationCategoryText(status.reason), moving_base::initializationReasonText(status.reason));
+		}
+		notified |= reason_bit;
+		_mb_reason_notice_time = now;
+	}
+
+	if (have && status.heading_fallback && !_mb_heading_fallback_warned) {
+		/* EVENT
+		 * @description Mode 1 used stationary native magnetic heading because dual-antenna heading was unavailable. Independent verification and all native arming checks remain required.
+		 */
+		events::send(events::ID("mb_static_heading_fallback"), events::Log::Warning,
+			     "Moving-base: stationary native heading fallback used");
+		mavlink_log_warning(&_mavlink_log_pub, "MB AIR HDG: stationary native fallback used");
+		_mb_heading_fallback_warned = true;
 	}
 
 	if (!_mb_reminder.update(now, state)) { return; }

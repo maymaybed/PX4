@@ -444,6 +444,7 @@ static const StreamListItem streams_list[] = {
 #endif // MOUNT_ORIENTATION_HPP
 #if defined(MOVING_BASE_REFERENCE_HPP)
 	create_stream_list_item<MavlinkStreamMovingBaseReference>(),
+	create_stream_list_item<MavlinkStreamMovingBaseReport>(),
 #endif // MOVING_BASE_REFERENCE_HPP
 #if defined(HIGH_LATENCY2_HPP)
 	create_stream_list_item<MavlinkStreamHighLatency2>(),

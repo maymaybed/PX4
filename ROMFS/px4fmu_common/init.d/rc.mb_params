@@ -1,12 +1,16 @@
 #!/bin/sh
-# 按设备角色标记使用中的参数，供地面站常规参数下载使用。
+# 标记统一参数组，供地面站常规参数下载使用。
 # param touch仅设置使用标记；以下检查也不改参数值、不写串口配置、不启动任务。
-# 使用标记在本次启动内保留，切换角色后须重启并重新加载参数列表。
+# 角色与配置修改后仍须重启；地面站可能需要重新加载参数元数据。
+
+# 统一显示全部MovingBase参数，便于核对与切换角色。
+# 仅改变参数可见性；实际功能仍由C++中的角色与实例判据控制。
+param touch MB_ROLE MB_MAV_INST MB_TS_RATE MB_REF_RATE MB_SRC_SYS MB_SRC_COMP MB_REF_TMO
+param touch MB_LEV_X MB_LEV_Y MB_LEV_Z MB_AL_EN MB_HDG_MODE MB_AL_BUDGET
 
 if param compare -s MB_ROLE 1
 then
-	# 车载参考端：公共配置与参考发送频率。
-	param touch MB_MAV_INST MB_TS_RATE MB_REF_RATE
+	# 车载参考端：检查专用实例配置。
 	if param compare -s MB_MAV_INST 0
 	then
 		if param compare MAV_0_CONFIG 0
@@ -44,11 +48,3 @@ then
 		fi
 	fi
 fi
-
-# NuttX NSH不支持elif，两个互斥角色分别使用独立的if判断。
-if param compare -s MB_ROLE 2
-then
-	# 机载接收端：公共配置与可信参考来源、接收超时。
-	param touch MB_MAV_INST MB_TS_RATE MB_SRC_SYS MB_SRC_COMP MB_REF_TMO MB_LEV_X MB_LEV_Y MB_LEV_Z
-fi
-# 两次角色查询会标记MB_ROLE；关闭或非法角色不展开其他配置。

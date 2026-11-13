@@ -332,6 +332,8 @@ public:
 	bool moving_base_transmitter_enabled() const { return _moving_base_transmitter_enabled; }
 	bool moving_base_receiver_enabled() const { return _moving_base_receiver_enabled.load(); }
 	void moving_base_timesync_request(uint64_t token);
+	uint8_t moving_base_source_system() const { return _moving_base_source_system; }
+	uint8_t moving_base_source_component() const { return _moving_base_source_component; }
 	int32_t moving_base_imu_mode() const { return _moving_base_imu_mode; }
 
 	/**
@@ -530,6 +532,8 @@ private:
 	bool _moving_base_transmitter_enabled{false};
 	px4::atomic_bool _moving_base_receiver_enabled{false};
 	int32_t _moving_base_receiver_timesync_rate{0};
+	uint8_t _moving_base_source_system{0};
+	uint8_t _moving_base_source_component{0};
 	void update_moving_base_roles();
 	param_t _moving_base_role_param{PARAM_INVALID};
 	param_t _moving_base_instance_param{PARAM_INVALID};

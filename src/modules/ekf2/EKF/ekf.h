@@ -97,11 +97,21 @@ public:
 
 #if defined(CONFIG_EKF2_MOVING_BASE)
 	// Queue a one-shot reset for the exact next delayed IMU sample. The wrapper
-	// additionally checks unarmed/landed state and independently verifies results.
+	// additionally checks unarmed/landed state and native EKF convergence.
 	bool requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const Vector3f &velocity,
-					     float heading_accuracy);
+					     float heading_accuracy, bool native_heading = false);
 	uint64_t movingBaseInitializedSample() const { return _mb_initialized_sample; }
 	bool movingBaseImuReady() const { return _imu_updated; }
+	bool movingBaseGnssHeadingReady();
+	float movingBaseGnssHeadingUncertainty(float reported) const
+	{
+#if defined(CONFIG_EKF2_GNSS) && defined(CONFIG_EKF2_GNSS_YAW)
+		return fmaxf(PX4_ISFINITE(reported) ? reported : 0.f, _params.gnss_heading_noise);
+#else
+		(void)reported;
+		return NAN;
+#endif
+	}
 	void enableMovingBaseInitialization(bool enabled)
 	{
 		_mb_enabled = enabled;
@@ -498,6 +508,7 @@ private:
 		Quatf q{};
 		Vector3f velocity{};
 		float heading_accuracy{};
+		bool native_heading{};
 	} _mb_pending{};
 	uint64_t _mb_initialized_sample{};
 	bool _mb_locked{};
@@ -909,6 +920,7 @@ private:
 	Vector3f calcEarthRateNED(float lat_rad) const;
 
 	// Control the filter fusion modes
+	void updateSystemFlags(uint64_t time_us);
 	void controlFusionModes(const imuSample &imu_delayed);
 
 #if defined(CONFIG_EKF2_EXTERNAL_VISION)

@@ -101,11 +101,25 @@ struct Aligned {
 class Receiver
 {
 public:
-	enum Reason : uint8_t { NONE, SOURCE, VERSION, INVALID, ORDER, WAIT_REFERENCE, WAIT_SYNC, NO_BRACKET, TIMEOUT, DISABLED, LEVER_UNAVAILABLE };
+	enum Reason : uint8_t {
+		NONE, // 0 当前正常，不代表全部导航量齐全
+		SOURCE, VERSION, INVALID, ORDER, // 1～4 常用报文拒绝详情，保留在last_reject_reason；3也可表示对齐目标无效
+		WAIT_REFERENCE, WAIT_SYNC, NO_BRACKET, // 5～7 等待可用参考、同步或新鲜对齐/时间覆盖
+		TIMEOUT, // 8 已有参考接收超时，属于异常
+		DISABLED, // 9 功能关闭，不是故障
+		LEVER_UNAVAILABLE // 10 杆臂补偿输入条件未满足，不表示硬件损坏
+	};
 	Receiver(uint8_t sys, uint8_t comp, uint64_t timeout) : _sys(sys), _comp(comp), _timeout(timeout) {}
 	Clock clock;
 	uint32_t accepted{}, rejected{}, sync_accepted{}, sync_rejected{}, epoch{1};
 	Reason reason{WAIT_REFERENCE};
+	Reason last_reject_reason{NONE};
+	uint64_t last_reject{};
+	void reject_sync(uint64_t now, Reason why = INVALID)
+	{
+		++sync_rejected;
+		last_reject_reason = why; last_reject = now;
+	}
 	uint64_t last_reference() const { return _last_good; }
 	uint8_t source_system() const { return _sys; }
 	uint8_t source_component() const { return _comp; }
@@ -118,33 +132,34 @@ public:
 	bool source(uint8_t sys, uint8_t comp) const { return sys == _sys && comp == _comp; }
 	bool sync(uint8_t sys, uint8_t comp, int64_t remote, int64_t token, uint64_t now)
 	{
-		if (!source(sys, comp) || remote <= 0 || token <= 0) { ++sync_rejected; return false; }
+		if (!source(sys, comp)) { reject_sync(now, SOURCE); return false; }
+		if (remote <= 0 || token <= 0) { reject_sync(now); return false; }
 		bool found = false;
 		for (auto &p : _pending) { if (p == uint64_t(token)) { p = 0; found = true; break; } }
-		if (!found) { ++sync_rejected; return false; }
+		if (!found) { reject_sync(now); return false; }
 		const auto gen = clock.generation;
 		const bool was_ready = clock.ready(now);
 		const bool ok = clock.update(uint64_t(token) / 1000, remote, now);
 		if (clock.generation != gen || (!was_ready && clock.ready(now))) { _size = 0; _next = 0; _last_pub = 0; _last_good = 0; ++epoch; }
-		if (ok) { ++sync_accepted; } else { ++sync_rejected; }
+		if (ok) { ++sync_accepted; } else { reject_sync(now); }
 		return ok;
 	}
 	bool receive(uint8_t sys, uint8_t comp, const Reference &r, uint64_t now)
 	{
-		if (!source(sys, comp)) { return reject(SOURCE); }
-		if (r.version != 1) { return reject(VERSION); }
-		if (!r.publication || (r.flags & ~31) || (r.flags && r.estimator == 255)) { return reject(INVALID); }
-		if (r.publication <= _last_pub) { return reject(ORDER); }
-		if ((r.flags & 3) && (!stamp(r.attitude, r.publication) || !quaternion(r.q))) { return reject(INVALID); }
-		if ((r.flags & 12) && !stamp(r.velocity, r.publication)) { return reject(INVALID); }
+		if (!source(sys, comp)) { return reject(SOURCE, now); }
+		if (r.version != 1) { return reject(VERSION, now); }
+		if (!r.publication || (r.flags & ~31) || (r.flags && r.estimator == 255)) { return reject(INVALID, now); }
+		if (r.publication <= _last_pub) { return reject(ORDER, now); }
+		if ((r.flags & 3) && (!stamp(r.attitude, r.publication) || !quaternion(r.q))) { return reject(INVALID, now); }
+		if ((r.flags & 12) && !stamp(r.velocity, r.publication)) { return reject(INVALID, now); }
 		for (unsigned i = 0; i < 3; ++i) {
-			if (((r.flags & 4) && i < 2 && !std::isfinite(r.v[i])) || ((r.flags & 8) && i == 2 && !std::isfinite(r.v[i]))) { return reject(INVALID); }
-			if ((r.flags & 16) && !std::isfinite(r.w[i])) { return reject(INVALID); }
+			if (((r.flags & 4) && i < 2 && !std::isfinite(r.v[i])) || ((r.flags & 8) && i == 2 && !std::isfinite(r.v[i]))) { return reject(INVALID, now); }
+			if ((r.flags & 16) && !std::isfinite(r.w[i])) { return reject(INVALID, now); }
 		}
-		if ((r.flags & 16) && !stamp(r.angular, r.publication)) { return reject(INVALID); }
+		if ((r.flags & 16) && !stamp(r.angular, r.publication)) { return reject(INVALID, now); }
 		uint64_t mapped = 0;
 		if (clock.to_local(r.publication, now, mapped)
-		    && ((mapped > now && mapped - now > 5000) || (now > mapped && now - mapped > _timeout))) { return reject(INVALID); }
+		    && ((mapped > now && mapped - now > 5000) || (now > mapped && now - mapped > _timeout))) { return reject(INVALID, now); }
 		if (_size) {
 			const auto &last = at(_size - 1);
 			if (last.estimator != r.estimator || last.quat_reset != r.quat_reset || last.vxy_reset != r.vxy_reset || last.vz_reset != r.vz_reset) {
@@ -206,7 +221,11 @@ private:
 	uint8_t _sys, _comp;
 	uint64_t _timeout;
 	const Reference &at(unsigned i) const { return _buffer[(_next + CAPACITY - _size + i) % CAPACITY]; }
-	bool reject(Reason r) { reason = r; ++rejected; return false; }
+	bool reject(Reason r, uint64_t now)
+	{
+		// 拒绝记录与当前对齐状态分离；偶发坏包不撤销仍然新鲜的有效输出。
+		last_reject_reason = r; last_reject = now; ++rejected; return false;
+	}
 	static bool stamp(uint64_t sample, uint64_t pub) { return sample && sample <= pub && pub - sample <= 100000; }
 	static bool quaternion(const float *q)
 	{

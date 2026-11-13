@@ -25,7 +25,7 @@ public:
 		for (unsigned i = 0; i < 3; ++i) { if (param_get(param_find(names[i]), &lever[i]) != 0) { lever[i] = NAN; } }
 		_lever.set(lever);
 	}
-	void reject_sync() { ++_core.sync_rejected; }
+	void reject_sync(uint64_t now) { _core.reject_sync(now, moving_base::Receiver::SOURCE); }
 	void request(uint64_t token) { _core.request(token); }
 	bool source(uint8_t sys, uint8_t comp) const { return _core.source(sys, comp); }
 	bool sync(uint8_t sys, uint8_t comp, int64_t remote, int64_t token, uint64_t now) { return _core.sync(sys, comp, remote, token, now); }
@@ -86,13 +86,14 @@ public:
 				// 最终无效帧仍发布撤销并消费目标时刻，但不计入有效对齐数。
 				_aligned.publish(out); _had_aligned = out.validity_flags != 0;
 				_published_epoch = _core.epoch; _last_target = target;
-				if (out.validity_flags) { ++_aligned_count; }
+				if (out.validity_flags) { ++_aligned_count; _last_valid_target = target; }
 				published = true; break;
 			}
 		}
-		if (!published && (!latest || !_imu_count)) { _core.align(now, now, aligned); }
-		if (!latest && _had_aligned) { publish_invalid(now); }
-		if (now - _last_status >= 1000000 || _last_reason != status_reason() || _last_ready != _core.clock.ready(now)) { publish_status(now); }
+		if (!published && (!latest || !_imu_count || !output_fresh(now))) { _core.align(now, now, aligned); }
+		// 参考仍在到达但目标IMU停止时，也必须按已有100ms样本时效撤销旧快照。
+		if ((!latest || !output_fresh(now)) && _had_aligned) { publish_invalid(now); }
+		if (now - _last_status >= 1000000 || _last_reason != status_reason(now) || _last_ready != _core.clock.ready(now)) { publish_status(now); }
 	}
 private:
 	moving_base::Receiver _core;
@@ -102,17 +103,24 @@ private:
 	uORB::Publication<moving_base_state_s> _received{ORB_ID(moving_base_received)};
 	uORB::Publication<moving_base_state_s> _aligned{ORB_ID(moving_base_aligned)};
 	uORB::Publication<moving_base_status_s> _status{ORB_ID(moving_base_status)};
-	uint64_t _imu_times[64]{}, _last_target{}, _last_status{};
+	uint64_t _imu_times[64]{}, _last_target{}, _last_valid_target{}, _last_status{};
 	unsigned _imu_count{}, _imu_next{};
 	uint32_t _aligned_count{}, _gyro_device{}, _published_epoch{};
 	moving_base::Receiver::Reason _last_reason{moving_base::Receiver::DISABLED};
 	bool _active{true}, _last_ready{}, _had_aligned{}, _lever_unavailable{};
-	moving_base::Receiver::Reason status_reason() const
+	static bool target_fresh(uint64_t target, uint64_t now)
 	{
-		// 接收/同步错误保留原原因；正常插值但补偿丢失速度时明确报告输出不可用。
-		return _core.reason == moving_base::Receiver::NONE && _lever_unavailable
-		       ? moving_base::Receiver::LEVER_UNAVAILABLE : _core.reason;
+		return target && now >= target && now - target <= 100000;
 	}
+	bool output_fresh(uint64_t now) const { return _had_aligned && target_fresh(_last_valid_target, now); }
+	moving_base::Receiver::Reason status_reason(uint64_t now) const
+	{
+		if (_core.reason != moving_base::Receiver::NONE && _core.reason != moving_base::Receiver::NO_BRACKET) { return _core.reason; }
+		if (_lever_unavailable && target_fresh(_last_target, now)) { return moving_base::Receiver::LEVER_UNAVAILABLE; }
+		if (_core.reason != moving_base::Receiver::NONE) { return _core.reason; }
+		return output_fresh(now) ? moving_base::Receiver::NONE : moving_base::Receiver::NO_BRACKET;
+	}
+
 	void publish_invalid(uint64_t now)
 	{
 		if (!_had_aligned) { return; }
@@ -125,11 +133,14 @@ private:
 	{
 		moving_base_status_s s{};
 		s.timestamp = now; s.last_reference = _core.last_reference(); s.last_sync = _core.clock.last();
+		s.timestamp_sample = _last_valid_target;
+		s.last_reject = _core.last_reject; s.last_reject_reason = _core.last_reject_reason;
+		s.ready = _active && status_reason(now) == moving_base::Receiver::NONE && output_fresh(now);
 		s.accepted = _core.accepted; s.rejected = _core.rejected; s.sync_accepted = _core.sync_accepted;
 		s.sync_rejected = _core.sync_rejected; s.aligned = _aligned_count;
 		s.mapping_generation = _core.clock.generation; s.reference_epoch = _core.epoch;
 		s.mapping_ready = _core.clock.ready(now); s.mapping_budget_us = _core.clock.budget();
-		s.reason = status_reason(); s.source_system = _core.source_system(); s.source_component = _core.source_component();
-		_status.publish(s); _last_status = now; _last_reason = status_reason(); _last_ready = s.mapping_ready;
+		s.reason = status_reason(now); s.source_system = _core.source_system(); s.source_component = _core.source_component();
+		_status.publish(s); _last_status = now; _last_reason = status_reason(now); _last_ready = s.mapping_ready;
 	}
 };

@@ -11,6 +11,13 @@
 namespace moving_base
 {
 
+// 仅排除非物理数值范围；原生磁航向准入由适配器的原生健康状态判定。
+// 仅检查不确定度能否用于数值运算，不另设GNSS/磁航向质量上限。
+inline bool validHeadingUncertainty(float sigma)
+{
+	return std::isfinite(sigma) && sigma > 0.f && std::isfinite(sigma * sigma);
+}
+
 // Initialization policy only. No parameter access, allocation, sensor publication,
 // navigation-state writes or flight-mode actions. An adapter must provide time-
 // matched observations and independent IMU verification before using this policy.
@@ -20,9 +27,18 @@ public:
 
 	enum class Stage : uint8_t { Disabled, Collecting, Candidate, Verifying, Ready, Failed, Locked };
 	enum class Reason : uint8_t {
-		None, Disabled, Time, Source, Validity, Heading, Vibration, Jump,
+		None, Disabled, Time, Source, Validity, Heading, NativeImuHealth, Jump,
 		Settling, FilterUnavailable, AwaitingInjection, Verification, Armed, Configuration,
-		ImuData, Ground, Bias, PrimaryChanged
+		ImuData, Ground, Bias, PrimaryChanged,
+		HeadingMissing, HeadingAccuracy, HeadingStale, HeadingTime, HeadingInvalid, // 19/20/22仅兼容旧记录
+		ReferenceStale, ReferenceInvalid, ReferenceTime, HeadingRate,
+		CarTilt, CarHeading, CarHorizontalVelocity, CarVerticalVelocity,
+		VerifyTime, VerifyImu, VerifyImuAngle, VerifyImuVelocity, VerifyNavigationAngle, VerifyNavigationVelocity,
+		SyncUnavailable, // 37：接收端明确报告等待私有时间同步
+		StaticHeadingWaiting, NativeHeadingInvalid, // 38静止窗口不足，39备用航向无效
+		ImuCoverage, // 40：IMU真实积分区间未连续覆盖目标窗口
+		NativeConvergence, // 41：兼容旧记录，新流程统一输出11
+		PrimaryPending // 42：等待当前选中实例自己的对准/复核状态
 	};
 
 	struct Observation {
@@ -33,30 +49,18 @@ public:
 		float velocity[3]{}; // Lever-corrected NED velocity at sample.
 		float heading_accuracy{};
 		float mapping_budget_us{};
-		bool heading_valid{}; // Real dual-antenna solution, never course over ground.
-		bool clipped{}, vibration_ok{};
+		bool heading_valid{}; // Valid GNSS heading or explicitly authorized native magnetic heading.
+		bool native_heading{}; // 仅mode1静止备用，不能来自外部参考帧。
+		bool clipped{}, imu_healthy{};
 	};
 
 	struct Limits {
 		uint64_t max_age_us{100000}, settle_us{1000000}, verify_us{1000000};
 		uint32_t min_samples{20}, filter_budget_us{300};
-		float max_heading_accuracy{0.08726646f}; // 5 degrees, prototype limit.
 		float max_rotation_rate{3.f}, max_acceleration{15.f};
 		float rotation_slack{0.05f}, velocity_slack{0.25f};
-		float verification_angle{0.08726646f}, verification_velocity{0.3f};
 	};
 
-	struct Verification {
-		uint64_t sample{};
-		// The adapter must integrate genuine aircraft IMU from the injection
-		// timestamp. Re-seeding from each reference would hide a constant tilt error.
-		float imu_angle_error{}, imu_velocity_error{};
-		float navigation_angle_error{}, navigation_velocity_error{};
-		bool independent{}, healthy{};
-	};
-
-	AlignmentGuard() = default;
-	explicit AlignmentGuard(const Limits &limits) : _limits(limits) {}
 
 	void configure(bool enabled, bool aircraft_role)
 	{
@@ -163,31 +167,23 @@ public:
 		return true;
 	}
 
-	bool verify(const Verification &v, uint64_t now)
+	// 注入后由原生EKF接管；普通未收敛只撤销就绪，不能重注入或循环自证。
+	bool verify_native(uint64_t sample, bool healthy, bool reset, uint64_t now)
 	{
-		if (_stage != Stage::Verifying && _stage != Stage::Ready) { return false; }
-
-		if (!fresh(_last_good, now) || !fresh(v.sample, now) || v.sample <= _verify_last
-		    || v.sample - _verify_last > _limits.max_age_us || v.sample != _last_good
-		    || !v.independent || !v.healthy || !bounded(v.imu_angle_error, _limits.verification_angle)
-		    || !bounded(v.imu_velocity_error, _limits.verification_velocity)
-		    || !bounded(v.navigation_angle_error, _limits.verification_angle)
-		    || !bounded(v.navigation_velocity_error, _limits.verification_velocity)) {
-			fail(Reason::Verification);
+		if (!_injected || _armed_once || _stage == Stage::Failed) { return false; }
+		if (!fresh(sample, now) || sample <= _verify_last) { return false; }
+		const bool gap = _verify_last && sample - _verify_last > _limits.max_age_us;
+		_verify_last = _last_good = sample;
+		if (!healthy || reset || gap) {
+			_stage = Stage::Verifying; _reason = Reason::Verification;
+			_verify_start = 0; _verify_samples = 0;
 			return false;
 		}
-
-		_verify_last = v.sample;
-
-		if (!_verify_start) { _verify_start = v.sample; }
-
+		if (!_verify_start) { _verify_start = sample; }
 		if (_verify_samples < UINT32_MAX) { ++_verify_samples; }
-
-		if (v.sample - _verify_start >= _limits.verify_us && _verify_samples >= _limits.min_samples) {
-			_stage = Stage::Ready;
-			_reason = _direct ? Reason::FilterUnavailable : Reason::None;
+		if (sample - _verify_start >= _limits.verify_us && _verify_samples >= _limits.min_samples) {
+			_stage = Stage::Ready; _reason = _direct ? Reason::FilterUnavailable : Reason::None;
 		}
-
 		return _stage == Stage::Ready;
 	}
 
@@ -195,7 +191,12 @@ public:
 	{
 		if (_armed_once || _stage == Stage::Disabled || _stage == Stage::Failed) { return; }
 
-		if (_last_good && !fresh(_last_good, now)) { reject(Reason::Time); }
+		if (_last_good && !fresh(_last_good, now)) {
+			if (_injected) {
+				_stage = Stage::Verifying; _reason = Reason::Verification;
+				_verify_start = 0; _verify_samples = 0;
+			} else { reject(Reason::Time); }
+		}
 	}
 
 	void invalidate(Reason reason)
@@ -261,10 +262,9 @@ private:
 		// Car heading is not required: aircraft dual-antenna heading replaces it.
 		if ((o.flags & 13u) != 13u) { return Reason::Validity; }
 
-		if (!o.heading_valid || !bounded(o.heading_accuracy, _limits.max_heading_accuracy)
-		    || o.heading_accuracy <= 0.f) { return Reason::Heading; }
+		if (!o.heading_valid || !validHeadingUncertainty(o.heading_accuracy)) { return Reason::Heading; }
 
-		if (o.clipped || !o.vibration_ok) { return Reason::Vibration; }
+		if (o.clipped || !o.imu_healthy) { return Reason::NativeImuHealth; }
 
 		float norm = 0.f;
 
@@ -312,8 +312,8 @@ private:
 namespace moving_base
 {
 
-// A selection generation prevents A -> B -> A from resurrecting A's old Ready.
-// The shared initializer serializes access; this policy needs no synchronization.
+// 每个初始化器固定绑定本实例与IMU；绑定身份变化不得继承已注入资格。
+// 选择器代次仅用于主实例诊断发布，不改变各实例自己的对准会话。
 class AlignmentOwner
 {
 public:
@@ -418,6 +418,216 @@ private:
 	unsigned _next{}, _count{};
 };
 
+// 新流程的原因出口；保留43个旧编号供历史日志解析，10个旧细分项不再输出。
+inline uint8_t initializationOutputReason(uint8_t code)
+{
+	using R = AlignmentGuard::Reason;
+	switch (static_cast<R>(code)) {
+	case R::HeadingAccuracy: case R::HeadingInvalid: return static_cast<uint8_t>(R::HeadingMissing);
+	case R::HeadingStale: return static_cast<uint8_t>(R::HeadingTime);
+	case R::VerifyTime: case R::VerifyImu: case R::VerifyImuAngle: case R::VerifyImuVelocity:
+	case R::VerifyNavigationAngle: case R::VerifyNavigationVelocity: case R::NativeConvergence:
+		return static_cast<uint8_t>(R::Verification);
+	default: return code;
+	}
+}
+
+// 选择器代次用于公共诊断防竞态，不用于重置各EKF实例的内部初始化状态。
+template<typename Status, typename Selector>
+inline bool initializationMatchesPrimary(const Status &status, const Selector &selector)
+{
+	return status.multi_mode && status.estimator_instance == selector.primary_instance
+	       && status.selector_generation == selector.instance_changed_count
+	       && status.gyro_device_id && status.gyro_device_id == selector.gyro_device_id;
+}
+
+// 初始化原因文本供 Commander 和解锁检查共用；旧原因码 0~17 保持不变。
+inline const char *initializationReasonText(uint8_t code)
+{
+	using R = AlignmentGuard::Reason;
+	switch (static_cast<R>(code)) {
+	case R::None: return "awaiting readiness";
+	case R::Disabled: return "initialization disabled";
+	case R::Time: return "reference timing lost";
+	case R::Source: return "reference source/epoch changed";
+	case R::Validity: return "reference fields invalid";
+	case R::Heading: return "aircraft heading invalid";
+	case R::NativeImuHealth: return "native IMU health check failed";
+	case R::Jump: return "attitude/velocity jump";
+	case R::Settling: return "collecting stable samples";
+	case R::FilterUnavailable: return "direct fallback; verify pending";
+	case R::AwaitingInjection: return "waiting for EKF injection";
+	case R::Verification: return "native EKF verification pending";
+	case R::Armed: return "session locked after arming";
+	case R::Configuration: return "initialization configuration changed";
+	case R::ImuData: return "alignment IMU integration data invalid";
+	case R::Ground: return "ground condition not met";
+	case R::Bias: return "IMU bias invalid";
+	case R::PrimaryChanged: return "EKF instance IMU identity changed";
+	case R::HeadingMissing: return "native dual-antenna heading not ready";
+	case R::HeadingAccuracy: return "GNSS heading accuracy exceeds limit";
+	case R::HeadingStale: return "aircraft GNSS heading stale";
+	case R::HeadingTime: return "alignment heading time match unavailable";
+	case R::HeadingInvalid: return "GNSS heading quality invalid";
+	case R::ReferenceStale: return "car reference missing/stale";
+	case R::ReferenceInvalid: return "car reference fields invalid";
+	case R::ReferenceTime: return "reference time coverage unavailable";
+	case R::HeadingRate: return "heading extrapolation rate too high";
+	case R::CarTilt: return "car tilt invalid";
+	case R::CarHeading: return "car heading invalid";
+	case R::NativeConvergence: return "waiting for native EKF convergence";
+	case R::PrimaryPending: return "waiting for selected EKF initialization status";
+	case R::CarHorizontalVelocity: return "car horizontal velocity invalid";
+	case R::CarVerticalVelocity: return "car vertical velocity invalid";
+	case R::VerifyTime: return "verification timing invalid";
+	case R::VerifyImu: return "independent IMU verification invalid";
+	case R::VerifyImuAngle: return "IMU attitude residual exceeds limit";
+	case R::VerifyImuVelocity: return "IMU velocity residual exceeds limit";
+	case R::VerifyNavigationAngle: return "EKF attitude residual exceeds limit";
+	case R::VerifyNavigationVelocity: return "EKF velocity residual exceeds limit";
+	case R::SyncUnavailable: return "time synchronization unavailable";
+	case R::StaticHeadingWaiting: return "stationary heading window unavailable";
+	case R::NativeHeadingInvalid: return "native magnetic heading not ready";
+	case R::ImuCoverage: return "alignment IMU history coverage incomplete";
+	}
+
+	return "unknown initialization reason";
+}
+
+// 等待只是条件尚未满足，不等于传感器损坏；已锁存故障的严重性由调用者优先处理。
+inline bool initializationIsWaiting(uint8_t code, bool had_reference)
+{
+	using R = AlignmentGuard::Reason;
+	switch (static_cast<R>(code)) {
+	case R::Settling: case R::AwaitingInjection: case R::Verification:
+	case R::HeadingMissing: case R::HeadingTime: case R::StaticHeadingWaiting: case R::NativeHeadingInvalid: case R::PrimaryPending:
+		return true;
+	case R::ReferenceStale: case R::SyncUnavailable:
+		return !had_reference;
+	default: return false;
+	}
+}
+
+// 显示按六类归组，具体原因仍保留；正常积累/等待不归为故障。
+inline const char *initializationCategoryText(uint8_t code)
+{
+	using R = AlignmentGuard::Reason;
+	switch (static_cast<R>(code)) {
+	case R::Time: case R::ReferenceTime: case R::HeadingTime: case R::SyncUnavailable:
+		return "TIME";
+	case R::Source: case R::Validity: case R::ReferenceInvalid: case R::ReferenceStale:
+	case R::CarTilt: case R::CarHeading: case R::CarHorizontalVelocity: case R::CarVerticalVelocity:
+		return "CAR REF";
+	case R::Heading: case R::HeadingMissing: case R::HeadingAccuracy: case R::HeadingStale:
+	case R::HeadingInvalid: case R::HeadingRate: case R::NativeHeadingInvalid:
+		return "AIR HDG";
+	case R::NativeImuHealth: case R::Jump: case R::ImuData: case R::Bias: case R::ImuCoverage:
+		return "IMU/MOTION";
+	case R::FilterUnavailable: case R::Verification: case R::VerifyTime: case R::VerifyImu:
+	case R::VerifyImuAngle: case R::VerifyImuVelocity: case R::VerifyNavigationAngle: case R::VerifyNavigationVelocity:
+		return "INIT/VERIFY";
+	case R::Disabled: case R::Armed: case R::Configuration: case R::Ground: case R::PrimaryChanged: case R::StaticHeadingWaiting:
+		return "CONFIG/STATE";
+	case R::None: case R::Settling: case R::AwaitingInjection: case R::NativeConvergence: case R::PrimaryPending:
+		return "PROGRESS";
+	}
+
+	return "CONFIG/STATE";
+}
+
+// 用真实IMU积分区间检查连续覆盖，不假定传感器固定为250Hz。
+struct ImuQuality { uint64_t sample{}, begin{}; bool clipped{}, healthy{}, data_valid{true}; };
+
+inline AlignmentGuard::Reason qualityCoverage(const AlignmentHistory<ImuQuality, 256> &history,
+		uint64_t sample, float angle_dt, float velocity_dt, bool &clipped)
+{
+	using R = AlignmentGuard::Reason;
+	const float dt = angle_dt > velocity_dt ? angle_dt : velocity_dt;
+
+	if (!std::isfinite(angle_dt) || !std::isfinite(velocity_dt) || angle_dt <= 0.f || velocity_dt <= 0.f
+	    || dt > .1f) { return R::ImuCoverage; }
+
+	const uint64_t span = uint64_t(dt * 1.e6f + .5f);
+	if (!span || sample < span) { return R::ImuCoverage; }
+
+	const uint64_t begin = sample - span;
+	uint64_t covered = begin, missing = 0;
+	bool healthy = true, found = false;
+
+	for (unsigned i = history.lower_bound(begin); i < history.count(); ++i) {
+		const auto &q = history.at(i);
+		if (q.sample <= begin) { continue; }
+		if (q.begin >= sample) { break; }
+		if (!q.data_valid) { return R::ImuData; }
+		if (!q.begin || q.begin >= q.sample) { return R::ImuCoverage; }
+
+		if (q.begin > covered) { missing += q.begin - covered; }
+		// 整个目标窗口仅容许合计100us的时间量化/积分长度舍入差；整帧缺样仍拒绝。
+		if (missing > 100) { return R::ImuCoverage; }
+
+		found = true;
+		healthy &= q.healthy;
+		clipped |= q.clipped;
+		if (q.sample > covered) { covered = q.sample < sample ? q.sample : sample; }
+		if (covered >= sample) { break; }
+	}
+
+	if (!found || missing + sample - covered > 100) { return R::ImuCoverage; }
+	return healthy && !clipped ? R::None : R::NativeImuHealth;
+}
+
+// 双天线航向按采样时刻匹配；仅覆盖接收周期末端的小空档，不延迟整个 EKF。
+struct HeadingSample { uint64_t sample{}; float yaw{}, accuracy{}; bool valid{}; };
+
+inline bool matchHeading(const AlignmentHistory<HeadingSample, 16> &history, uint64_t sample,
+			 float &yaw, float &accuracy, AlignmentGuard::Reason *reason = nullptr)
+{
+	if (reason) { *reason = AlignmentGuard::Reason::HeadingTime; }
+	HeadingSample a{}, b{};
+	const bool bracketed = history.bracket(sample, 250000, a, b);
+
+	if (!bracketed) {
+		if (history.count() < 2) { return false; }
+
+		a = history.at(history.count() - 2);
+		b = history.at(history.count() - 1);
+
+		// 最多外推 50ms；断流、回退或缺少两帧时仍拒绝。
+		if (sample <= b.sample || sample - b.sample > 50000 || b.sample <= a.sample
+		    || b.sample - a.sample > 250000) { return false; }
+	}
+
+	if (!a.valid || !b.valid || !std::isfinite(a.yaw) || !std::isfinite(b.yaw)
+	    || !std::isfinite(a.accuracy) || !std::isfinite(b.accuracy)
+	    || a.accuracy <= 0.f || b.accuracy <= 0.f) {
+		if (reason) { *reason = AlignmentGuard::Reason::HeadingMissing; }
+		return false;
+	}
+
+	const float delta = matrix::wrap_pi(b.yaw - a.yaw);
+	const float dt = float(b.sample - a.sample) * 1.e-6f;
+	const float f = dt > 0.f ? float(sample - a.sample) * 1.e-6f / dt : 0.f;
+	yaw = matrix::wrap_pi(a.yaw + f * delta);
+	accuracy = a.accuracy > b.accuracy ? a.accuracy : b.accuracy;
+
+	if (!bracketed) {
+		if (dt < .02f) { return false; }
+
+		if (fabsf(delta / dt) > 3.f) {
+			if (reason) { *reason = AlignmentGuard::Reason::HeadingRate; }
+			return false;
+		}
+
+		const float ahead = float(sample - b.sample) * 1.e-6f;
+		// 保守放大两帧测量误差，并计入 15rad/s² 的未建模角加速度预算。
+		accuracy = (f - 1.f) * a.accuracy + f * b.accuracy + .5f * 15.f * ahead * ahead;
+	}
+
+	const bool valid = std::isfinite(yaw) && validHeadingUncertainty(accuracy);
+	if (reason) { *reason = valid ? AlignmentGuard::Reason::None : AlignmentGuard::Reason::HeadingMissing; }
+	return valid;
+}
+
 inline bool interpolateObservation(const AlignmentGuard::Observation &a, const AlignmentGuard::Observation &b,
 				   uint64_t sample, AlignmentGuard::Observation &out)
 {
@@ -466,6 +676,24 @@ inline bool composePlateAttitude(const float car_q[4], float aircraft_heading, f
 	if (normal(2) < .5f || fabsf(y) >= 1.f) { return false; }
 
 	matrix::Quatf(matrix::Eulerf(-asinf(y), atan2f(x, normal(2)), aircraft_heading)).copyTo(out);
+	return true;
+}
+
+// mode2：操作者确认两板前向同向、安装平面平行。仅复制车载倾角，绝不使用车载航向。
+inline bool composeParallelAttitude(const float car_q[4], float aircraft_heading, float out[4])
+{
+	const matrix::Quatf car(car_q);
+
+	if (!car.isAllFinite() || fabsf(car.norm_squared() - 1.f) > .01f || !std::isfinite(aircraft_heading)) { return false; }
+
+	const matrix::Eulerf tilt(car);
+	const matrix::Quatf aircraft(matrix::Eulerf(tilt.phi(), tilt.theta(), aircraft_heading));
+
+	const matrix::Vector3f normal = matrix::Dcmf(aircraft).col(2);
+
+	if (!aircraft.isAllFinite() || normal(2) < .5f) { return false; }
+
+	aircraft.copyTo(out);
 	return true;
 }
 

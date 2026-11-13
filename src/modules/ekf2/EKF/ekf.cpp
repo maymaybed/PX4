@@ -40,6 +40,9 @@
  */
 
 #include "ekf.h"
+#if defined(CONFIG_EKF2_MOVING_BASE)
+#include "../moving_base/MovingBaseAlignment.hpp"
+#endif
 
 #include <mathlib/mathlib.h>
 
@@ -620,18 +623,46 @@ void Ekf::print_status()
 }
 
 #if defined(CONFIG_EKF2_MOVING_BASE)
+// 原生GNSS质量与双天线准入：不新增精度、星数或定位质量门限。
+bool Ekf::movingBaseGnssHeadingReady()
+{
+#if defined(CONFIG_EKF2_GNSS) && defined(CONFIG_EKF2_GNSS_YAW)
+	if (!(_params.ekf2_gps_ctrl & static_cast<int32_t>(GnssCtrl::YAW))) { return false; }
+	// 冷启动尚无倾角时原生融合未运行：在真实延迟时刻消费样本，调用同一个原生检查器。
+	// 只在MB显式启用且滤波器未初始化时运行；不伪造“已融合”，不重复消费该样本。
+	if (_mb_enabled && !_filter_initialised && _imu_updated && _gps_buffer) {
+		// 与正常融合共用真实系统标志，不能用冷启动默认“静止/运动”状态通过检查。
+		updateSystemFlags(_time_delayed_us);
+		gnssSample sample{};
+		if (_gps_buffer->pop_first_older_than(_time_delayed_us, &sample)) {
+			_gnss_checks.run(sample, _time_delayed_us);
+		}
+	}
+	return _gnss_checks.passed() && !_control_status.flags.gnss_yaw_fault && !_fault_status.flags.bad_hdg
+	       && isNewestSampleRecent(_time_last_gps_buffer_push, 2 * GNSS_MAX_INTERVAL)
+	       && isNewestSampleRecent(_time_last_gnss_yaw_buffer_push, 2 * GNSS_YAW_MAX_INTERVAL)
+	       && (!_control_status.flags.gnss_yaw || !_aid_src_gnss_yaw.innovation_rejected);
+#else
+	return false;
+#endif
+}
+
 bool Ekf::requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const Vector3f &velocity,
-		float heading_accuracy)
+		float heading_accuracy, bool native_heading)
 {
 	if (!_mb_enabled || _mb_initialized_sample || _mb_locked || !sample || sample != _time_delayed_us || !_imu_updated
 	    || !q.isAllFinite() || fabsf(q.norm_squared() - 1.f) > .01f || !velocity.isAllFinite()
-	    || !PX4_ISFINITE(heading_accuracy) || heading_accuracy <= 0.f || heading_accuracy > math::radians(5.f)) {
+	    || !moving_base::validHeadingUncertainty(heading_accuracy)) {
 		return false;
 	}
 
+	if (native_heading && (!_control_status.flags.vehicle_at_rest || _control_status.flags.in_air
+	    || !_control_status.flags.yaw_align || !(_control_status.flags.mag_hdg || _control_status.flags.mag_3D)
+	    || _control_status.flags.mag_fault || _control_status.flags.mag_field_disturbed)) { return false; }
+
 	if (!_filter_initialised && !_output_predictor.hasMovingBaseOutput(sample)) { return false; }
 
-	_mb_pending = {sample, q, velocity, heading_accuracy};
+	_mb_pending = {sample, q, velocity, heading_accuracy, native_heading};
 	return true;
 }
 
@@ -641,6 +672,13 @@ bool Ekf::applyMovingBaseInitialization(uint64_t sample)
 
 	if (_mb_pending.sample != sample) {
 		_mb_pending.sample = 0; // Never apply a stale request at a later horizon.
+		return false;
+	}
+
+	if (_mb_pending.native_heading && (!_control_status.flags.vehicle_at_rest || _control_status.flags.in_air
+	    || !(_control_status.flags.mag_hdg || _control_status.flags.mag_3D)
+	    || _control_status.flags.mag_fault || _control_status.flags.mag_field_disturbed)) {
+		_mb_pending.sample = 0;
 		return false;
 	}
 
@@ -656,9 +694,12 @@ bool Ekf::applyMovingBaseInitialization(uint64_t sample)
 	resetVelocityTo(_mb_pending.velocity, Vector3f(.04f, .04f, .04f));
 	_control_status.flags.tilt_align = true;
 	_control_status.flags.yaw_align = true;
-	_control_status.flags.heading_observable = true;
-	_control_status.flags.yaw_manual = true;
-	_control_status.flags.mag_heading_consistent = false;
+	if (!_mb_pending.native_heading) {
+		_control_status.flags.heading_observable = true;
+		_control_status.flags.yaw_manual = true;
+		_control_status.flags.mag_heading_consistent = false;
+	}
+	// 静止备用复用原生磁航向，不将其标成外部手动航向而中断磁融合。
 	_time_last_heading_fuse = sample;
 	_filter_initialised = true;
 

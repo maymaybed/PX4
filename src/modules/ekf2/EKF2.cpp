@@ -48,26 +48,6 @@ static px4::atomic<EKF2 *> _objects[EKF2_MAX_INSTANCES] {};
 static px4::atomic<EKF2Selector *> _ekf2_selector {nullptr};
 #endif // CONFIG_EKF2_MULTI_INSTANCE
 
-#if defined(CONFIG_EKF2_MOVING_BASE)
-namespace
-{
-pthread_mutex_t mb_initializer_mutex = PTHREAD_MUTEX_INITIALIZER;
-moving_base::Initializer *mb_initializer{nullptr};
-unsigned mb_users{};
-
-// Only the selected primary attempts a lease. Never wait in an IMU work queue;
-// a concurrent selector handover defers this extra processing, not native EKF.
-class MovingBaseLease
-{
-public:
-	~MovingBaseLease() { unlock(); }
-	bool acquire() { _held = pthread_mutex_trylock(&mb_initializer_mutex) == 0; return _held; }
-	void unlock() { if (_held) { pthread_mutex_unlock(&mb_initializer_mutex); _held = false; } }
-private:
-	bool _held{false};
-};
-} // namespace
-#endif
 
 EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
 	ModuleParams(nullptr),
@@ -242,19 +222,12 @@ EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
 	_param_ekf2_gyr_b_lim(_params->ekf2_gyr_b_lim)
 {
 #if defined(CONFIG_EKF2_MOVING_BASE)
-	pthread_mutex_lock(&mb_initializer_mutex);
-	++mb_users;
-
-	// Allocate once during module construction, never in the IMU work queue.
-	// Role 2 reserves the shared object even with MB_AL_EN=0 so enabling the
-	// initialization gate does not allocate in Run(). Roles 0/1 reserve nothing.
-	if (!mb_initializer && _param_mb_role.get() == 2) {
-		mb_initializer = new moving_base::Initializer();
-
-		if (!mb_initializer) { PX4_ERR("MB initializer allocation failed; restart EKF on ground"); }
+	// 每个EKF实例在构造期分配自己的对准状态；角色0/1不分配，IMU热路径不分配。
+	if (_param_mb_role.get() == 2) {
+		_mb_initializer = new moving_base::Initializer();
+		if (!_mb_initializer) { PX4_ERR("MB initializer allocation failed; restart EKF on ground"); }
 	}
 
-	pthread_mutex_unlock(&mb_initializer_mutex);
 #endif
 	initFusionControl();
 	AdvertiseTopics();
@@ -263,11 +236,8 @@ EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
 EKF2::~EKF2()
 {
 #if defined(CONFIG_EKF2_MOVING_BASE)
-	pthread_mutex_lock(&mb_initializer_mutex);
+	delete _mb_initializer;
 
-	if (--mb_users == 0) { delete mb_initializer; mb_initializer = nullptr; }
-
-	pthread_mutex_unlock(&mb_initializer_mutex);
 #endif
 	perf_free(_ekf_update_perf);
 	perf_free(_msg_missed_imu_perf);
@@ -478,6 +448,11 @@ int EKF2::print_status(bool verbose)
 #if defined(CONFIG_EKF2_MOVING_BASE)
 	PX4_INFO_RAW("ekf2:%d moving-base seed: %llu\n", _instance,
 		     (unsigned long long)_ekf.movingBaseInitializedSample());
+	if (_mb_initializer) {
+		const auto &status = _mb_initializer->status();
+		PX4_INFO_RAW("ekf2:%d MB stage: %u reason: %u ready: %d gyro: %u\n", _instance,
+			     unsigned(status.stage), unsigned(status.reason), status.ready, unsigned(status.gyro_device_id));
+	}
 #endif
 
 	perf_print_counter(_ekf_update_perf);
@@ -880,41 +855,27 @@ void EKF2::Run()
 		UpdateSystemFlagsSample(ekf2_timestamps);
 
 #if defined(CONFIG_EKF2_MOVING_BASE)
-		MovingBaseLease mb_lease;
 		moving_base::Initializer *initializer = nullptr;
 		const bool mb_enabled = _param_mb_al_en.get() && _param_mb_role.get() == 2;
+		const hrt_abstime mb_interval = _mb_diagnostics_only ? 100_ms :
+					       (_mb_initializer && _mb_initializer->injected() ? 20_ms : 0);
 
-		if ((mb_enabled || _mb_participated) && (!_mb_diagnostics_only || now >= _mb_diagnostics_last + 100_ms)) {
+		if ((mb_enabled || _mb_participated) && (!mb_interval || now >= _mb_diagnostics_last + mb_interval)) {
 			_mb_diagnostics_last = now;
-			bool selected = !_multi_mode;
-
-			if (_multi_mode) {
-				_mb_selector_sub.update(&_mb_selector);
-				selected = _mb_selector.timestamp && now >= _mb_selector.timestamp
-					   && now - _mb_selector.timestamp < 2_s && _mb_selector.primary_instance == _instance
-					   && _mb_selector.gyro_device_id == _device_id_gyro;
-			}
-
-			// Backups keep native fusion. Disabling also cancels any pending seed.
-			if (!selected || !mb_enabled) { _ekf.enableMovingBaseInitialization(false); }
-
-			if (selected && mb_lease.acquire()) {
-				initializer = mb_initializer;
-
-				if (initializer) {
-					_mb_participated = true;
-					initializer->configure(_param_mb_al_en.get(), _param_mb_role.get() == 2,
-							       _param_mb_al_budget.get(), _param_mb_src_sys.get(), _param_mb_src_comp.get());
-					const bool bound = initializer->bind(_instance, _device_id_gyro,
-									    _multi_mode ? _mb_selector.instance_changed_count : 0, _multi_mode);
-					_ekf.enableMovingBaseInitialization(mb_enabled && bound);
-					initializer->prepare(_ekf, imu_sample_new, _device_id_gyro, moving_base_clipped, _param_ekf2_gps_yaw_off.get());
-					_mb_diagnostics_only = initializer->diagnostics_only();
-				}
-
-				// No lease across native computation unless a verification/sample
-				// is actually prepared. Disabled/armed diagnostics are lightweight.
-				if (!initializer || !initializer->prepared()) { initializer = nullptr; mb_lease.unlock(); }
+			initializer = _mb_initializer;
+			if (initializer) {
+				_mb_participated = true;
+				initializer->configure(_param_mb_al_en.get(), _param_mb_role.get() == 2,
+						       _param_mb_al_budget.get(), _param_mb_src_sys.get(), _param_mb_src_comp.get(),
+						       _param_mb_hdg_mode.get());
+				// 所有实例各自对准；选择器切换不重置已运行实例，也不复制其他实例的状态。
+				const bool bound = initializer->bind(_instance, _device_id_gyro, _multi_mode);
+				_ekf.enableMovingBaseInitialization(mb_enabled && bound);
+				initializer->prepare(_ekf, imu_sample_new, _device_id_gyro, moving_base_clipped, _param_ekf2_gps_yaw_off.get());
+				_mb_diagnostics_only = initializer->diagnostics_only();
+				if (!initializer->prepared()) { initializer = nullptr; }
+			} else {
+				_ekf.enableMovingBaseInitialization(false);
 			}
 		}
 #endif
@@ -928,8 +889,6 @@ void EKF2::Run()
 
 #if defined(CONFIG_EKF2_MOVING_BASE)
 		if (initializer) { initializer->finish(_ekf, hrt_absolute_time(), ekf_updated); }
-
-		mb_lease.unlock();
 
 		// Let the native selector discover real IMU identity even when moving
 		// motion prevents static initialization. No valid attitude is advertised.

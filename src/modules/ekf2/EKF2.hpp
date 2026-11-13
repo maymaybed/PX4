@@ -288,8 +288,7 @@ private:
 	bool _mb_diagnostics_only{false};
 	hrt_abstime _mb_diagnostics_last{};
 	hrt_abstime _mb_bootstrap_status_last{};
-	uORB::Subscription _mb_selector_sub{ORB_ID(estimator_selector_status)};
-	estimator_selector_status_s _mb_selector{};
+	moving_base::Initializer *_mb_initializer{nullptr};
 #endif
 
 	px4::atomic_bool _task_should_exit{false};
@@ -538,6 +537,7 @@ private:
 #if defined(CONFIG_EKF2_MOVING_BASE)
 		(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
 		(ParamInt<px4::params::MB_AL_BUDGET>) _param_mb_al_budget,
+		(ParamInt<px4::params::MB_HDG_MODE>) _param_mb_hdg_mode,
 		(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
 		(ParamInt<px4::params::MB_SRC_SYS>) _param_mb_src_sys,
 		(ParamInt<px4::params::MB_SRC_COMP>) _param_mb_src_comp,

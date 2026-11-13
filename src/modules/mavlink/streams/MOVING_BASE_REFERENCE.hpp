@@ -12,6 +12,8 @@
 #include <uORB/Publication.hpp>
 #include <uORB/Subscription.hpp>
 #include <uORB/topics/moving_base_reference.h>
+#include <uORB/topics/moving_base_status.h>
+#include <uORB/topics/vehicle_status.h>
 #include <uORB/topics/estimator_selector_status.h>
 #include <uORB/topics/estimator_status_flags.h>
 #include <uORB/topics/vehicle_attitude.h>
@@ -256,6 +258,68 @@ private:
 		msg.vz_reset_counter = ref.vz_reset_counter;
 		msg.estimator_instance = ref.estimator_instance;
 		mavlink_msg_moving_base_reference_send_struct(_mavlink->get_channel(), &msg);
+		return true;
+	}
+};
+
+// 机载回报与车载参考共用本文件，保持消息文件数量；不改变初始化或解锁逻辑。
+class MavlinkStreamMovingBaseReport : public MavlinkStream
+{
+public:
+	static MavlinkStream *new_instance(Mavlink *mavlink)
+	{
+		return mavlink->moving_base_receiver_enabled() ? new MavlinkStreamMovingBaseReport(mavlink) : nullptr;
+	}
+	static constexpr const char *get_name_static() { return "MOVING_BASE_REPORT"; }
+	static constexpr uint16_t get_id_static() { return MAVLINK_MSG_ID_MOVING_BASE_REPORT; }
+	const char *get_name() const override { return get_name_static(); }
+	uint16_t get_id() override { return get_id_static(); }
+	unsigned get_size() override
+	{
+		return _mavlink->moving_base_receiver_enabled() && !_completion_sent
+		       ? MAVLINK_MSG_ID_MOVING_BASE_REPORT_LEN + MAVLINK_NUM_NON_PAYLOAD_BYTES : 0;
+	}
+private:
+	explicit MavlinkStreamMovingBaseReport(Mavlink *mavlink) : MavlinkStream(mavlink) {}
+	uORB::Subscription _init_sub{ORB_ID(moving_base_init_status)};
+	uORB::Subscription _vehicle_sub{ORB_ID(vehicle_status)};
+	uORB::Subscription _report_selector_sub{ORB_ID(estimator_selector_status)};
+	bool _completion_sent{false};
+	static bool fresh(uint64_t now, uint64_t stamp)
+	{
+		return stamp && stamp <= now && now - stamp <= 3000000;
+	}
+	bool send() override
+	{
+		if (!_mavlink->moving_base_receiver_enabled() || _completion_sent) { return false; }
+		const uint64_t now = hrt_absolute_time();
+		moving_base_status_s init{};
+		vehicle_status_s vehicle{};
+		const bool init_fresh = _init_sub.copy(&init) && fresh(now, init.timestamp);
+		const bool vehicle_fresh = _vehicle_sub.copy(&vehicle) && fresh(now, vehicle.timestamp);
+		bool primary_current = !init.multi_mode && init.estimator_instance == 0 && init.gyro_device_id;
+		if (init.multi_mode) {
+			estimator_selector_status_s selector{};
+			primary_current = _report_selector_sub.copy(&selector) && fresh(now, selector.timestamp)
+				&& init.estimator_instance == selector.primary_instance && init.selector_generation == selector.instance_changed_count
+				&& init.gyro_device_id && init.gyro_device_id == selector.gyro_device_id;
+		}
+		// 每次机载启动仅报告一次最终完成；失败、等待和旧样本均不发送完成通知。
+		if (!init_fresh || !vehicle_fresh || !primary_current || init.stage != 4 || !init.ready || !vehicle.pre_flight_checks_pass
+		    || vehicle.arming_state == vehicle_status_s::ARMING_STATE_ARMED) { return false; }
+		mavlink_moving_base_report_t report{};
+		report.time_boot_us = now;
+		report.target_system = _mavlink->moving_base_source_system();
+		report.target_component = _mavlink->moving_base_source_component();
+		report.protocol_version = 1;
+		report.stage = init_fresh ? init.stage : 255;
+		report.reason = init_fresh ? init.reason : 255;
+		report.flags = (init_fresh ? 1 : 0) | (init_fresh && init.ready ? 2 : 0)
+			       | (vehicle_fresh && vehicle.pre_flight_checks_pass ? 4 : 0)
+			       | (vehicle_fresh && vehicle.arming_state == vehicle_status_s::ARMING_STATE_ARMED ? 8 : 0);
+		if (_mavlink->getProtocolVersion() != 2) { _mavlink->setProtocolVersion(2); }
+		mavlink_msg_moving_base_report_send_struct(_mavlink->get_channel(), &report);
+		_completion_sent = true;
 		return true;
 	}
 };
