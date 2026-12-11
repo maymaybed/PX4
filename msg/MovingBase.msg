@@ -69,9 +69,10 @@ bool lever_arm_compensated               # 仅 aligned：本帧至少一个有�
 # MESSAGE MovingBaseStatus
 # 动平台诊断共用结构；接收诊断与初始化诊断仍使用不同 topic，不能互相替代。
 # moving_base_status：接收、时钟映射、插值与杆臂补偿诊断。
-# moving_base_init_status：当前主 EKF 的独立初始化、原生收敛复核与地面就绪诊断；备用实例内部保留自身结果。
+# moving_base_init_status：当前主 EKF 的初始化与就绪接口。
+# moving_base_estimator_status：各EKF独立诊断；用estimator_instance识别EKF，不假定ULog multi_id等于EKF编号。
 # 未用于当前 topic 的字段保持零值；ready 不是空中姿态健康标志，也不替代原生起飞检查。
-# TOPICS moving_base_status moving_base_init_status
+# TOPICS moving_base_status moving_base_init_status moving_base_estimator_status
 
 uint64 timestamp                         # 本机诊断发布时间，单位 us
 uint64 timestamp_sample                  # status：最近有效对齐目标时刻；init_status：本实例延迟IMU时刻，单位us
@@ -86,9 +87,9 @@ uint32 rejected                          # 仅 status：未通过协议/来源�
 uint32 sync_accepted                     # 仅 status：通过私有同步校验的应答数
 uint32 sync_rejected                     # 仅 status：未通过私有同步校验的应答数
 uint32 aligned                           # 仅 status：最终至少保留一个有效量的对齐输出数，非补偿尝试次数
-uint32 mapping_generation                # 仅 status：私有时钟映射代次
-uint32 reference_epoch                   # 仅 status：参考连续性代次
-float32 mapping_budget_us                # 仅 status：时钟映射预算，单位 us，不等同于实测同步误差
+uint32 mapping_generation                # status：当前私有映射代次；init：候选参考的映射代次
+uint32 reference_epoch                   # status：当前参考代次；init：候选参考的连续性代次
+float32 mapping_budget_us                # status或init候选参考的映射预算，us，不是实测同步误差
 uint8 source_system                      # 仅 status：可信车载系统编号
 uint8 source_component                   # 仅 status：可信车载组件编号
 bool mapping_ready                       # 仅 status：私有时间映射满足当前就绪条件
@@ -97,6 +98,38 @@ uint32 filter_elapsed_us                 # 仅 init_status：本帧额外对准�
 uint32 filter_max_us                     # 仅 init_status：本估计器会话额外对准滤波的最大记录耗时
 float32[4] candidate_q                    # 仅 init_status：候选四元数 [w,x,y,z]；注入后保留实际初值
 float32[3] candidate_velocity             # 仅 init_status：候选 NED 速度，单位 m/s；注入后保留实际初值
+# 以下字段仅初始化topic使用；来源是实际选择分支，不从姿态接近程度推断。
+uint8 SOURCE_NONE = 0
+uint8 SOURCE_CAR_DIRECT = 1              # 受保护直通的车载参考
+uint8 SOURCE_CAR_FILTER = 2              # 车载参考经过附加初始化滤波
+uint8 SOURCE_AIR_EKF = 3                 # 保留机载延迟EKF自身状态
+uint8 SOURCE_AIR_GNSS = 4                # 机载双天线航向（可能经过附加滤波）
+uint8 SOURCE_AIR_MAG = 5                 # mode1原生磁航向（静止/地面运动）
+uint8 tilt_source                        # 最终候选横滚/俯仰来源；接纳后冻结
+float32 tilt_difference                  # 注入前机载与坐标转换后车载的倾角差，rad；NaN表示未比较，接纳后冻结；不含航向差
+uint8 yaw_source                         # 最终候选航向来源；接纳后冻结
+uint8 velocity_source                    # 最终候选三维速度来源；接纳后冻结
+bool initialization_filter_used          # 当前候选构成时选用了附加滤波路径；不表示最终每个分量仍来自滤波器
+uint64 candidate_sample                  # 候选对应的本机延迟IMU采样时刻，us
+uint64 request_timestamp                 # 最近一次被内核排队的请求时刻，本机发布时间钟，us
+uint64 requested_sample                  # 最近一次被内核排队的精确延迟采样时刻，us
+uint64 injection_ack_timestamp           # 首次观察内核接纳的本机时刻，us；不是injected_sample
+float32[4] car_reference_q               # 时间对齐后、航向/平台坐标变换前的车载四元数
+float32[3] car_reference_velocity        # 时间对齐后的车载参考速度
+float32[4] native_q_before               # 机载延迟EKF姿态的只读预测，供候选比较；原生有效时预测至candidate_sample，不是输出预测器
+float32[3] native_velocity_before        # 候选构成前的机载延迟EKF速度
+uint64 native_state_sample               # 本帧处理后的延迟EKF时刻，us；与输出预测器时间分开
+float32[4] native_state_q                # 当前延迟EKF状态；native_attitude_valid为false时不得当作有效姿态
+float32[3] native_state_velocity         # 当前延迟EKF速度；按下列有效位判读
+bool native_attitude_valid               # 当前原生EKF姿态是否有效，不由是否已有数值推断
+bool native_horizontal_velocity_valid
+bool native_vertical_velocity_valid
+bool native_tilt_align
+bool native_yaw_align
+bool native_gnss_vel
+bool native_gnss_yaw
+float32[4] applied_q                     # 内核接纳瞬间实际写入的归一化四元数；接纳后冻结
+float32[3] applied_velocity              # 内核接纳瞬间实际写入的速度；不是随后融合/预测结果
 float32 imu_angle_error                  # 历史诊断保留，当前版本不用于放行，默认0
 float32 imu_velocity_error               # 历史诊断保留，当前版本不用于放行，默认0
 float32 navigation_angle_error           # 历史诊断保留，当前版本不用于放行，默认0
@@ -104,13 +137,14 @@ float32 navigation_velocity_error        # 历史诊断保留，当前版本不�
 uint32 gyro_device_id                    # 仅 init_status：绑定主 EKF 的实际陀螺设备标识
 uint32 selector_generation               # 仅 init_status：绑定时的 estimator_selector_status.instance_changed_count
 uint8 estimator_instance                 # 仅 init_status：实际绑定的主 EKF 编号，不固定为 0
+bool is_primary                          # 仅初始化诊断：发布时是否为已确认的当前主实例
 bool multi_mode                          # 仅 init_status：实际运行于原生多 EKF 模式，各实例独立对准
 uint8 stage                              # 仅 init_status：0关闭、1积累、2候选、3复核、4就绪、5失败锁存、6解锁后锁定
 bool injected                            # 仅 init_status：当前实例已接纳精确延迟时刻的初值
 bool any_injected                        # 仅 init_status：任一实例曾接纳初值，关开关不清除；板重启清除
 bool ready                               # status：当前至少一个对齐量新鲜且处理正常；init：地面复核通过。均非解锁许可
 bool direct_warning                      # 仅 init_status：曾采用受保护直通；不代表可绕过复核
-bool heading_fallback                    # 仅 init_status：曾采用mode1静止原生磁航向，警告保持到本次会话结束
+bool heading_fallback                    # 仅 init_status：曾采用mode1原生磁航向（静止/地面运动），警告保持到本次会话结束
 
 # reason 的取值随 topic 区分，不能把接收原因按初始化原因解释。
 # status.reason为当前处理状态；last_reject_reason为历史拒绝记录，两者共用以下编号：
@@ -123,7 +157,7 @@ bool heading_fallback                    # 仅 init_status：曾采用mode1静�
 # init_status 扩展：27车载倾角无效、28车载航向无效、29车载水平速度无效、30车载垂直速度无效。
 # init_status 扩展：31复核时间无效、32独立IMU复核无效、33独立姿态残差超限、34独立速度残差超限、
 #                   35导航姿态残差超限、36导航速度残差超限。
-# init_status 扩展：37私有时间同步未就绪、38静止备用航向窗口不足、39原生磁航向无效。
+# init_status 扩展：37私有时间同步未就绪、38旧版静止备用航向窗口不足（仅兼容历史记录）、39原生磁航向无效。
 # init_status 扩展：40对准IMU历史覆盖不足；不等同于原生IMU健康故障。
 # init_status 扩展：41仅兼容旧记录；当前复核统一为11，仍等待原生EKF持续稳定，不重复注入。
 # Commander/自检提示扩展：42等待当前选中EKF自己的状态；正常主实例切换不触发17锁存。

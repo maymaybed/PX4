@@ -210,7 +210,7 @@ void EstimatorChecks::checkMovingBase(const Context &context, Report &reporter)
 		 */
 		reporter.armingCheckFailure(NavModes::None, health_component_t::local_position_estimate,
 					    events::ID("check_moving_base_heading_fallback"), events::Log::Warning,
-					    "Moving-base used stationary native heading fallback");
+					    "Moving-base used native magnetic heading fallback");
 	}
 }
 #endif

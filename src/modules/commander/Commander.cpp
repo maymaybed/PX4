@@ -2647,11 +2647,11 @@ void Commander::informMovingBaseProgress()
 
 	if (have && status.heading_fallback && !_mb_heading_fallback_warned) {
 		/* EVENT
-		 * @description Mode 1 used stationary native magnetic heading because dual-antenna heading was unavailable. Independent verification and all native arming checks remain required.
+		 * @description Mode 1 used native magnetic heading because dual-antenna heading was unavailable. Independent verification and all native arming checks remain required.
 		 */
 		events::send(events::ID("mb_static_heading_fallback"), events::Log::Warning,
-			     "Moving-base: stationary native heading fallback used");
-		mavlink_log_warning(&_mavlink_log_pub, "MB AIR HDG: stationary native fallback used");
+			     "Moving-base: native magnetic heading fallback used");
+		mavlink_log_warning(&_mavlink_log_pub, "MB AIR HDG: native magnetic fallback used");
 		_mb_heading_fallback_warned = true;
 	}
 

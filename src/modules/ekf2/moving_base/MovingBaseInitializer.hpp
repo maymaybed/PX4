@@ -14,6 +14,7 @@
 # include <time.h>
 #endif
 #include <uORB/Publication.hpp>
+#include <uORB/PublicationMulti.hpp>
 #include <uORB/Subscription.hpp>
 #include <uORB/topics/moving_base_state.h>
 #include <uORB/topics/moving_base_status.h>
@@ -28,7 +29,7 @@ namespace moving_base
 {
 
 // 每个EKF实例各持一个初始化器；独立历史、IMU质量、注入与原生复核。
-// 构造期分配，固定容量，不增加任务。只有当前主实例发布公共就绪诊断。
+// 构造期分配，固定容量，不增加任务。各实例均发布独立诊断；公共就绪仍仅由主实例发布。
 class Initializer
 {
 public:
@@ -42,9 +43,8 @@ public:
 
 		if (_heading_mode >= 0 && _heading_mode != heading_mode) {
 			_guard.invalidate(AlignmentGuard::Reason::Configuration);
-			_filter_started = _native_anchor = false;
+			_filter_started = false;
 			_heading_source = 255;
-			_static_since = _static_last = 0;
 		}
 
 		_heading_mode = heading_mode;
@@ -68,10 +68,11 @@ public:
 			_filter_started = _filter_fault = false;
 			_reference_current = _heading_current = _prepared = false;
 			_last_sample = _last_publish = _last_correction = 0;
-			_latest_reference = _latest_heading = _static_since = _static_last = 0;
+			_latest_reference = _latest_heading = 0;
 			_heading_source = 255;
-			_native_anchor = _heading_fallback_used = _native_reset_known = false;
+			_heading_fallback_used = _native_reset_known = false;
 			_status = {};
+			_status.tilt_difference = NAN;
 			_status.estimator_instance = instance;
 			_status.gyro_device_id = gyro;
 			_status.multi_mode = multi;
@@ -183,7 +184,7 @@ public:
 		if (!native_heading_ready) { heading_reason = AlignmentGuard::Reason::HeadingMissing; }
 		_observation.heading_valid = native_heading_ready && heading_fresh && matchHeading(_headings, imu.time_us, heading,
 						_observation.heading_accuracy, &heading_reason);
-		uint8_t source = 0; // 0双天线，1静止原生磁航向；不得将航迹角当作机体航向。
+		uint8_t source = 0; // 0双天线，1原生磁航向（允许地面运动）；不得将航迹角当作机体航向。
 
 		if (_heading_mode == 1) {
 			const auto &control = ekf.control_status_flags();
@@ -195,35 +196,17 @@ public:
 						  && fabsf(ekf.state().quat_nominal.norm_squared() - 1.f) < .01f
 						  && std::isfinite(variance) && variance > 0.f
 						  && std::isfinite(heading_ratio) && heading_ratio >= 0.f && heading_ratio <= 1.f;
-			const bool stationary = ground(now) && control.vehicle_at_rest
-						&& matrix::Vector3f(_observation.velocity).isAllFinite()
-						&& matrix::Vector3f(_observation.velocity).norm() < .15f;
-
-			if (!stationary || !native_valid || !_static_last || imu.time_us <= _static_last
-			    || imu.time_us - _static_last > 100000) {
-				_static_since = 0;
-				if (!_guard.injected()) { _native_anchor = false; }
-			}
-
-			_static_last = imu.time_us;
-			if (stationary && native_valid && !_static_since) { _static_since = imu.time_us; }
-
 			if (!_observation.heading_valid) {
 				source = 1;
-				_observation.heading_valid = stationary && native_valid && _static_since
-							    && imu.time_us - _static_since >= 1000000;
-				heading_reason = !native_valid ? AlignmentGuard::Reason::NativeHeadingInvalid : AlignmentGuard::Reason::StaticHeadingWaiting;
-
+				const matrix::Quatf native = ekf.movingBasePredictedQuaternion();
+				_observation.heading_valid = ground(now) && native_valid && native.isAllFinite()
+					&& fabsf(native.norm_squared() - 1.f) < .01f;
+				heading_reason = AlignmentGuard::Reason::NativeHeadingInvalid;
 				if (_observation.heading_valid) {
-					// 仅首次取值，之后不回读注入后的自身航向作为复核参考，避免循环自证。
-					if (!_native_anchor) {
-						_native_yaw = matrix::Eulerf(ekf.state().quat_nominal).psi();
-						_native_accuracy = sqrtf(variance);
-						_native_anchor = true;
-					}
-
-					heading = _native_yaw;
-					_observation.heading_accuracy = _native_accuracy;
+					// 地面运动时实时跟随本实例的预测航向，不冻结首次读值。
+					// 初值接纳后prepare不再进入此路径，复核仍由原生健康结果完成。
+					heading = matrix::Eulerf(native).psi();
+					_observation.heading_accuracy = sqrtf(variance);
 				}
 			}
 		}
@@ -237,7 +220,7 @@ public:
 
 		if (_heading_source != 255 && _heading_source != source) {
 			_guard.invalidate(AlignmentGuard::Reason::Source);
-			_filter_started = _native_anchor = false;
+			_filter_started = false;
 			_heading_source = source;
 			publish(now);
 			return;
@@ -256,6 +239,9 @@ public:
 			return;
 		}
 
+		const matrix::Quatf car_reference_q(_observation.q);
+		const matrix::Vector3f car_reference_velocity(_observation.velocity);
+
 		// mode2仅适用于已确认同向、平行安装；其他模式仍用车载绝对航向转换平面法向。
 		const bool attitude_valid = _heading_mode == 2 ?
 			composeParallelAttitude(_observation.q, heading, _observation.q) :
@@ -271,6 +257,16 @@ public:
 			publish(now);
 			return;
 		}
+
+		_status.candidate_sample = imu.time_us;
+		car_reference_q.copyTo(_status.car_reference_q);
+		car_reference_velocity.copyTo(_status.car_reference_velocity);
+		_status.mapping_generation = _observation.generation;
+		_status.reference_epoch = _observation.epoch;
+		_status.mapping_budget_us = _observation.mapping_budget_us;
+		_status.source_system = _observation.source_system;
+		_status.source_component = _observation.source_component;
+
 
 		_heading_fallback_used |= source == 1;
 
@@ -312,25 +308,52 @@ public:
 			_filter_fault |= !healthy || _status.filter_elapsed_us > _budget;
 			const bool direct = _guard.choose_direct(!_filter_fault, _filter_fault ? UINT32_MAX : 0);
 			_candidate = direct || _filter_fault ? _reference : _filter.state();
+			_status.tilt_source = direct || _filter_fault ? moving_base_status_s::SOURCE_CAR_DIRECT : moving_base_status_s::SOURCE_CAR_FILTER;
+			_status.yaw_source = _observation.native_heading ? moving_base_status_s::SOURCE_AIR_MAG : moving_base_status_s::SOURCE_AIR_GNSS;
+			_status.velocity_source = _status.tilt_source;
+			_status.initialization_filter_used = !direct && !_filter_fault;
+			ekf.state().quat_nominal.copyTo(_status.native_q_before);
+			ekf.state().vel.copyTo(_status.native_velocity_before);
 			const auto &control = ekf.control_status_flags();
-			if (ekf.attitude_valid() && ekf.state().quat_nominal.isAllFinite()
-			    && fabsf(ekf.state().quat_nominal.norm_squared() - 1.f) < .01f) {
-				const matrix::Eulerf own(ekf.state().quat_nominal);
-				float yaw = matrix::Eulerf(_candidate.q).psi();
-				const float variance = ekf.getYawVar();
-				if (control.yaw_align && (control.gnss_yaw || _observation.native_heading)
-				    && std::isfinite(variance) && variance > 0.f
-				    && std::isfinite(ekf.getHeadingInnovationTestRatio()) && ekf.getHeadingInnovationTestRatio() <= 1.f) {
-					yaw = own.psi();
-					_observation.heading_accuracy = math::max(_observation.heading_accuracy, sqrtf(variance));
+			_status.tilt_difference = NAN;
+			if (ekf.attitude_valid()) {
+				// Native state is still at the previous prediction step here. Compare and
+				// retain its read-only prediction at this reference's delayed IMU endpoint.
+				const matrix::Quatf native = ekf.movingBasePredictedQuaternion();
+				native.copyTo(_status.native_q_before);
+				if (native.isAllFinite() && fabsf(native.norm_squared() - 1.f) < .01f) {
+					const matrix::Eulerf own(native);
+					matrix::Eulerf selected(_candidate.q);
+					if (nativeTiltConsistent(_reference.q, native, _status.tilt_difference)) {
+						_status.tilt_source = moving_base_status_s::SOURCE_AIR_EKF;
+						selected.phi() = own.phi();
+						selected.theta() = own.theta();
+					}
+					const float variance = ekf.getYawVar();
+					if (control.yaw_align && (control.gnss_yaw || _observation.native_heading)
+					    && std::isfinite(variance) && variance > 0.f
+					    && std::isfinite(ekf.getHeadingInnovationTestRatio()) && ekf.getHeadingInnovationTestRatio() <= 1.f) {
+						_status.yaw_source = moving_base_status_s::SOURCE_AIR_EKF;
+						selected.psi() = own.psi();
+						_observation.heading_accuracy = math::max(_observation.heading_accuracy, sqrtf(variance));
+					}
+					_candidate.q = matrix::Quatf(selected);
 				}
-				_candidate.q = matrix::Quatf(matrix::Eulerf(own.phi(), own.theta(), yaw));
 			}
 			if (control.gnss_vel && !control.inertial_dead_reckoning && !control.wind_dead_reckoning
 			    && ekf.isLocalHorizontalPositionValid() && ekf.isLocalVerticalVelocityValid()
-			    && ekf.state().vel.isAllFinite()) { _candidate.velocity = ekf.state().vel; }
+			    && ekf.state().vel.isAllFinite()) {
+				_candidate.velocity = ekf.state().vel;
+				_status.velocity_source = moving_base_status_s::SOURCE_AIR_EKF;
+			}
 			_candidate.q.copyTo(_status.candidate_q);
 			_candidate.velocity.copyTo(_status.candidate_velocity);
+
+			AlignmentGuard::Observation final_candidate = _observation;
+			_candidate.q.copyTo(final_candidate.q);
+			_candidate.velocity.copyTo(final_candidate.velocity);
+			const uint16_t sources = _status.tilt_source | (_status.yaw_source << 3) | (_status.velocity_source << 6);
+			_guard.observe_candidate(final_candidate, sources);
 
 			if (_guard.can_inject() && ground(now)) {
 				// Parameters normally refresh outside the hot path. At this single
@@ -355,8 +378,11 @@ public:
 					return;
 				}
 
-				ekf.requestMovingBaseInitialization(imu.time_us, _candidate.q, _candidate.velocity,
-								 _observation.heading_accuracy, _observation.native_heading);
+				if (ekf.requestMovingBaseInitialization(imu.time_us, _candidate.q, _candidate.velocity,
+								  _observation.heading_accuracy, _observation.native_heading)) {
+					_status.request_timestamp = hrt_absolute_time();
+					_status.requested_sample = imu.time_us;
+				}
 			}
 		}
 
@@ -365,9 +391,29 @@ public:
 
 	void finish(Ekf &ekf, uint64_t now, bool updated)
 	{
+		// Record the delayed state even before estimator_attitude is advertised.
+		// Invalid native states stay explicitly invalid instead of fabricating an early attitude output.
+		_status.native_state_sample = ekf.time_delayed_us();
+		ekf.state().quat_nominal.copyTo(_status.native_state_q);
+		ekf.state().vel.copyTo(_status.native_state_velocity);
+		_status.native_attitude_valid = ekf.attitude_valid();
+		_status.native_horizontal_velocity_valid = ekf.isLocalHorizontalPositionValid();
+		_status.native_vertical_velocity_valid = ekf.isLocalVerticalVelocityValid();
+		_status.native_tilt_align = ekf.control_status_flags().tilt_align;
+		_status.native_yaw_align = ekf.control_status_flags().yaw_align;
+		_status.native_gnss_vel = ekf.control_status_flags().gnss_vel;
+		_status.native_gnss_yaw = ekf.control_status_flags().gnss_yaw;
+
 		if (_prepared && updated) {
 			if (!_guard.injected() && ekf.movingBaseInitializedSample() == _reference.sample) {
-				if (_guard.acknowledge_injection(_reference.sample, _reference.sample)) { any_injected().store(true); }
+				if (_guard.acknowledge_injection(_reference.sample, _reference.sample)) {
+					any_injected().store(true);
+					_status.injection_ack_timestamp = now;
+					ekf.movingBaseAppliedQuaternion().copyTo(_status.applied_q);
+					ekf.movingBaseAppliedVelocity().copyTo(_status.applied_velocity);
+					// Emit the acceptance immediately, even if a periodic diagnostic was just published.
+					_last_publish = 0;
+				}
 
 			} else if (_guard.injected()) {
 				estimator_status_s status{};
@@ -539,14 +585,17 @@ private:
 		_status.heading_fallback = _heading_fallback_used;
 		_status.ready = _enabled && _owner_current && ground(now) && now >= _last_sample
 				&& now - _last_sample < 500000 && _guard.ready(_last_sample);
-		// 备用实例保留内部状态；只有当前主实例发布公共诊断，选择器代次用于解锁端防竞态。
-		if (_owner.multi()) {
-			estimator_selector_status_s selector{};
-			if (!_selector_sub.copy(&selector) || !selector.timestamp || now < selector.timestamp
-			    || now - selector.timestamp >= 2000000 || selector.primary_instance != _owner.instance()
-			    || selector.gyro_device_id != _owner.gyro()) { return; }
-			_status.selector_generation = selector.instance_changed_count;
-		}
+		estimator_selector_status_s selector{};
+		const bool selector_valid = _selector_sub.copy(&selector) && selector.timestamp && now >= selector.timestamp
+					    && now - selector.timestamp < 2000000;
+		_status.selector_generation = selector_valid ? selector.instance_changed_count : 0;
+		_status.is_primary = !_owner.multi() || (selector_valid && selector.primary_instance == _owner.instance()
+						       && selector.gyro_device_id == _owner.gyro());
+		// All EKFs retain an independent log stream; no selector gate may hide a backup's acceptance.
+		_instance_pub.publish(_status);
+		// Only the selected primary feeds the existing readiness interface.
+		if (!_status.is_primary) { return; }
+
 		_pub.publish(_status);
 	}
 
@@ -561,6 +610,7 @@ private:
 	uORB::Subscription _status_sub{ORB_ID(vehicle_status)};
 	uORB::Subscription _land_sub{ORB_ID(vehicle_land_detected)};
 	uORB::Publication<moving_base_status_s> _pub{ORB_ID(moving_base_init_status)};
+	uORB::PublicationMulti<moving_base_status_s> _instance_pub{ORB_ID(moving_base_estimator_status)};
 	const param_t _enable_handle{param_find("MB_AL_EN")};
 	const param_t _role_handle{param_find("MB_ROLE")};
 	const param_t _heading_mode_handle{param_find("MB_HDG_MODE")};
@@ -579,10 +629,8 @@ private:
 	uint32_t _current_epoch{}, _current_generation{};
 	uint32_t _budget{300};
 	int32_t _heading_mode{-1};
-	uint64_t _static_since{}, _static_last{};
-	float _native_yaw{}, _native_accuracy{};
 	uint8_t _heading_source{255};
-	bool _native_anchor{}, _heading_fallback_used{};
+	bool _heading_fallback_used{};
 	uint8_t _system{1}, _component{1};
 	bool _enabled{}, _owner_current{}, _prepared{}, _filter_started{}, _filter_fault{};
 	bool _reference_current{}, _heading_current{};

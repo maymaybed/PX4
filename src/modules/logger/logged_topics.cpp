@@ -171,10 +171,15 @@ void LoggedTopics::add_default_topics()
 	add_optional_topic_multi("sensor_temp", 100, 4);
 	add_optional_topic_multi("rpm", 200);
 	add_topic_multi("timesync_status", 1000, 3);
-	add_optional_topic("moving_base_received", 20);
-	add_optional_topic("moving_base_status", 1000);
-	add_optional_topic("moving_base_aligned", 20);
-	add_optional_topic("moving_base_init_status", 100);
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	// Keep late-advertised MovingBase topics: optional subscriptions are discarded at logger startup.
+	add_topic("moving_base_reference", 20);
+	add_topic("moving_base_received", 20);
+	add_topic("moving_base_status", 100);
+	add_topic("moving_base_aligned", 20);
+	add_topic("moving_base_init_status");
+	add_topic_multi("moving_base_estimator_status");
+#endif
 	add_optional_topic_multi("telemetry_status", 1000, 4);
 
 	// EKF multi topics
@@ -189,6 +194,13 @@ void LoggedTopics::add_default_topics()
 			}
 		}
 	}
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	// Capture delayed states and output attitude across initialization, including late-created EKF instances.
+	add_topic_multi("estimator_states", 50);
+	add_topic_multi("estimator_attitude", 50);
+	add_topic_multi("estimator_local_position", 50);
+#endif
 
 	// important EKF topics (higher rate)
 	add_optional_topic("estimator_selector_status", 10);

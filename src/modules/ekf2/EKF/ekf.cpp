@@ -262,15 +262,8 @@ bool Ekf::initialiseTilt()
 	return true;
 }
 
-void Ekf::predictState(const imuSample &imu_delayed)
+Quatf Ekf::predictQuaternion(const imuSample &imu_delayed) const
 {
-	if (std::fabs(_gpos.latitude_rad() - _earth_rate_lat_ref_rad) > math::radians(1.0)) {
-		_earth_rate_lat_ref_rad = _gpos.latitude_rad();
-		_earth_rate_NED = calcEarthRateNED((float)_earth_rate_lat_ref_rad);
-		_gravity = LatLonAlt::Wgs84::gravity(_earth_rate_lat_ref_rad);
-		_output_predictor.set_gravity(_gravity);
-	}
-
 	// apply imu bias corrections
 	const Vector3f delta_ang_bias_scaled = getGyroBias() * imu_delayed.delta_ang_dt;
 	Vector3f corrected_delta_ang = imu_delayed.delta_ang - delta_ang_bias_scaled;
@@ -281,7 +274,19 @@ void Ekf::predictState(const imuSample &imu_delayed)
 	const Quatf dq(AxisAnglef{corrected_delta_ang});
 
 	// rotate the previous quaternion by the delta quaternion using a quaternion multiplication
-	_state.quat_nominal = (_state.quat_nominal * dq).normalized();
+	return (_state.quat_nominal * dq).normalized();
+}
+
+void Ekf::predictState(const imuSample &imu_delayed)
+{
+	if (std::fabs(_gpos.latitude_rad() - _earth_rate_lat_ref_rad) > math::radians(1.0)) {
+		_earth_rate_lat_ref_rad = _gpos.latitude_rad();
+		_earth_rate_NED = calcEarthRateNED((float)_earth_rate_lat_ref_rad);
+		_gravity = LatLonAlt::Wgs84::gravity(_earth_rate_lat_ref_rad);
+		_output_predictor.set_gravity(_gravity);
+	}
+
+	_state.quat_nominal = predictQuaternion(imu_delayed);
 	_R_to_earth = Dcmf(_state.quat_nominal);
 
 	// Calculate an earth frame delta velocity
@@ -656,7 +661,7 @@ bool Ekf::requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const
 		return false;
 	}
 
-	if (native_heading && (!_control_status.flags.vehicle_at_rest || _control_status.flags.in_air
+	if (native_heading && (_control_status.flags.in_air
 	    || !_control_status.flags.yaw_align || !(_control_status.flags.mag_hdg || _control_status.flags.mag_3D)
 	    || _control_status.flags.mag_fault || _control_status.flags.mag_field_disturbed)) { return false; }
 
@@ -675,7 +680,7 @@ bool Ekf::applyMovingBaseInitialization(uint64_t sample)
 		return false;
 	}
 
-	if (_mb_pending.native_heading && (!_control_status.flags.vehicle_at_rest || _control_status.flags.in_air
+	if (_mb_pending.native_heading && (_control_status.flags.in_air
 	    || !(_control_status.flags.mag_hdg || _control_status.flags.mag_3D)
 	    || _control_status.flags.mag_fault || _control_status.flags.mag_field_disturbed)) {
 		_mb_pending.sample = 0;
@@ -699,12 +704,15 @@ bool Ekf::applyMovingBaseInitialization(uint64_t sample)
 		_control_status.flags.yaw_manual = true;
 		_control_status.flags.mag_heading_consistent = false;
 	}
-	// 静止备用复用原生磁航向，不将其标成外部手动航向而中断磁融合。
+	// 备用航向复用原生磁航向，不将其标成外部手动航向而中断磁融合。
 	_time_last_heading_fuse = sample;
 	_filter_initialised = true;
 
 	if (cold) { _output_predictor.alignMovingBaseOutput(sample, _state.quat_nominal, _state.vel, _gpos); }
 
+	// Snapshot the actual reset before subsequent native fusion/output prediction changes it.
+	_mb_applied_q = _state.quat_nominal;
+	_mb_applied_velocity = _state.vel;
 	_mb_initialized_sample = sample;
 	_mb_pending.sample = 0;
 	return true;

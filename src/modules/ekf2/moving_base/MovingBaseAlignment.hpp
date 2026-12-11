@@ -18,6 +18,25 @@ inline bool validHeadingUncertainty(float sigma)
 	return std::isfinite(sigma) && sigma > 0.f && std::isfinite(sigma * sigma);
 }
 
+// 保留机载倾角前，与同一延迟时间轴、已转换到机载坐标的车载倾角比较。
+// 首版5度：历史运动启动不一致样本约7~9度；尚须更多实测复核。
+// 比较机体系重力方向，排除航向差；不是重复原生IMU健康检查。
+inline bool nativeTiltConsistent(const matrix::Quatf &reference, const matrix::Quatf &native, float &difference)
+{
+	difference = NAN;
+
+	if (!reference.isAllFinite() || !native.isAllFinite()
+	    || fabsf(reference.norm_squared() - 1.f) > .01f || fabsf(native.norm_squared() - 1.f) > .01f) {
+		return false;
+	}
+
+	const matrix::Vector3f reference_down = matrix::Dcmf(reference.normalized()).row(2);
+	const matrix::Vector3f native_down = matrix::Dcmf(native.normalized()).row(2);
+	difference = atan2f(reference_down.cross(native_down).norm(), reference_down.dot(native_down));
+	constexpr float max_tilt_difference = 5.f * .01745329252f; // rad
+	return difference <= max_tilt_difference;
+}
+
 // Initialization policy only. No parameter access, allocation, sensor publication,
 // navigation-state writes or flight-mode actions. An adapter must provide time-
 // matched observations and independent IMU verification before using this policy.
@@ -35,7 +54,7 @@ public:
 		CarTilt, CarHeading, CarHorizontalVelocity, CarVerticalVelocity,
 		VerifyTime, VerifyImu, VerifyImuAngle, VerifyImuVelocity, VerifyNavigationAngle, VerifyNavigationVelocity,
 		SyncUnavailable, // 37：接收端明确报告等待私有时间同步
-		StaticHeadingWaiting, NativeHeadingInvalid, // 38静止窗口不足，39备用航向无效
+		StaticHeadingWaiting, NativeHeadingInvalid, // 38旧版静止窗口不足（兼容保留），39备用航向无效
 		ImuCoverage, // 40：IMU真实积分区间未连续覆盖目标窗口
 		NativeConvergence, // 41：兼容旧记录，新流程统一输出11
 		PrimaryPending // 42：等待当前选中实例自己的对准/复核状态
@@ -50,7 +69,7 @@ public:
 		float heading_accuracy{};
 		float mapping_budget_us{};
 		bool heading_valid{}; // Valid GNSS heading or explicitly authorized native magnetic heading.
-		bool native_heading{}; // 仅mode1静止备用，不能来自外部参考帧。
+		bool native_heading{}; // 仅mode1原生磁航向备用，不能来自外部参考帧。
 		bool clipped{}, imu_healthy{};
 	};
 
@@ -133,6 +152,29 @@ public:
 		}
 
 		return true;
+	}
+
+	// Final source selection shares the existing settling window; source changes
+	// and output jumps cannot inherit a stable raw-reference window.
+	void observe_candidate(const Observation &candidate, uint16_t sources)
+	{
+		if (_injected || _armed_once || (_stage != Stage::Collecting && _stage != Stage::Candidate)) { return; }
+
+		if (_have_candidate) {
+			const float dt = candidate.sample > _previous_candidate.sample ?
+				float(candidate.sample - _previous_candidate.sample) * 1.e-6f : 0.f;
+			if (sources != _candidate_sources) {
+				reject(Reason::Settling);
+			} else if (dt <= 0.f || dt > float(_limits.max_age_us) * 1.e-6f
+				   || angle(candidate.q, _previous_candidate.q) > _limits.rotation_slack + _limits.max_rotation_rate * dt
+				   || distance(candidate.velocity, _previous_candidate.velocity) > _limits.velocity_slack + _limits.max_acceleration * dt) {
+				reject(Reason::Jump);
+			}
+		}
+
+		_previous_candidate = candidate;
+		_candidate_sources = sources;
+		_have_candidate = true;
 	}
 
 	// Called AFTER the additional filter has returned, before a navigation write.
@@ -286,6 +328,7 @@ private:
 		_window_start = 0;
 		_samples = 0;
 		_have_previous = false;
+		_have_candidate = false;
 		_last_good = 0;
 	}
 
@@ -299,6 +342,9 @@ private:
 
 	Limits _limits{};
 	Observation _previous{};
+	Observation _previous_candidate{};
+	uint16_t _candidate_sources{};
+	bool _have_candidate{};
 	Stage _stage{Stage::Disabled};
 	Reason _reason{Reason::Disabled};
 	uint64_t _window_start{}, _last_good{}, _injected_sample{}, _verify_start{}, _verify_last{};

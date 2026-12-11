@@ -101,7 +101,11 @@ public:
 	bool requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const Vector3f &velocity,
 					     float heading_accuracy, bool native_heading = false);
 	uint64_t movingBaseInitializedSample() const { return _mb_initialized_sample; }
+	const Quatf &movingBaseAppliedQuaternion() const { return _mb_applied_q; }
+	const Vector3f &movingBaseAppliedVelocity() const { return _mb_applied_velocity; }
 	bool movingBaseImuReady() const { return _imu_updated; }
+	// Read-only prediction to the pending delayed IMU endpoint; never writes EKF state.
+	Quatf movingBasePredictedQuaternion() const { return predictQuaternion(_imu_buffer.get_oldest()); }
 	bool movingBaseGnssHeadingReady();
 	float movingBaseGnssHeadingUncertainty(float reported) const
 	{
@@ -511,6 +515,8 @@ private:
 		bool native_heading{};
 	} _mb_pending{};
 	uint64_t _mb_initialized_sample{};
+	Quatf _mb_applied_q{};
+	Vector3f _mb_applied_velocity{};
 	bool _mb_locked{};
 	bool _mb_enabled{};
 #endif
@@ -729,6 +735,7 @@ private:
 	void initialiseCovariance();
 
 	// predict ekf state
+	Quatf predictQuaternion(const imuSample &imu_delayed) const;
 	void predictState(const imuSample &imu_delayed);
 
 	// predict ekf covariance
