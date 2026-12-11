@@ -107,6 +107,11 @@ public:
 			_armed_once = true;
 			_stage = Stage::Locked;
 			_reason = Reason::Armed;
+		} else if (!armed && _stage == Stage::Locked && _injected) {
+			// Keep the verified initialization for the remainder of this power
+			// cycle. Landing/disarming must not force another MB alignment.
+			_stage = Stage::Ready;
+			_reason = _direct ? Reason::FilterUnavailable : Reason::None;
 		}
 	}
 
@@ -210,14 +215,16 @@ public:
 	}
 
 	// 注入后由原生EKF接管；普通未收敛只撤销就绪，不能重注入或循环自证。
-	bool verify_native(uint64_t sample, bool healthy, bool reset, uint64_t now)
+	bool verify_native(uint64_t sample, bool healthy, bool reset, uint64_t now,
+			  Reason native_reason = Reason::Verification)
 	{
 		if (!_injected || _armed_once || _stage == Stage::Failed) { return false; }
 		if (!fresh(sample, now) || sample <= _verify_last) { return false; }
 		const bool gap = _verify_last && sample - _verify_last > _limits.max_age_us;
 		_verify_last = _last_good = sample;
 		if (!healthy || reset || gap) {
-			_stage = Stage::Verifying; _reason = Reason::Verification;
+			_stage = Stage::Verifying;
+			_reason = gap || reset ? Reason::VerifyTime : native_reason;
 			_verify_start = 0; _verify_samples = 0;
 			return false;
 		}
@@ -464,18 +471,10 @@ private:
 	unsigned _next{}, _count{};
 };
 
-// 新流程的原因出口；保留43个旧编号供历史日志解析，10个旧细分项不再输出。
+// 新流程的原因出口；保留合并前的细分编号，旧日志仍可按原编号解析。
 inline uint8_t initializationOutputReason(uint8_t code)
 {
-	using R = AlignmentGuard::Reason;
-	switch (static_cast<R>(code)) {
-	case R::HeadingAccuracy: case R::HeadingInvalid: return static_cast<uint8_t>(R::HeadingMissing);
-	case R::HeadingStale: return static_cast<uint8_t>(R::HeadingTime);
-	case R::VerifyTime: case R::VerifyImu: case R::VerifyImuAngle: case R::VerifyImuVelocity:
-	case R::VerifyNavigationAngle: case R::VerifyNavigationVelocity: case R::NativeConvergence:
-		return static_cast<uint8_t>(R::Verification);
-	default: return code;
-	}
+	return code;
 }
 
 // 选择器代次用于公共诊断防竞态，不用于重置各EKF实例的内部初始化状态。

@@ -83,6 +83,7 @@ public:
 	const moving_base_status_s &status() const { return _status; }
 
 	bool prepared() const { return _prepared; }
+	void set_standalone_enabled(bool enabled) { _standalone_enabled = enabled; }
 	bool diagnostics_only() const
 	{
 		return _guard.stage() == AlignmentGuard::Stage::Locked || _guard.stage() == AlignmentGuard::Stage::Failed;
@@ -97,7 +98,7 @@ public:
 
 		// Once armed, retain only rate-limited diagnostics. No subscriptions,
 		// reference interpolation or additional filtering in the flying hot path.
-		if (!_enabled || diagnostics_only()) { publish(now); return; }
+		if ((!_enabled && !_standalone_enabled) || diagnostics_only()) { publish(now); return; }
 
 		if (_heading_mode < 0 || _heading_mode > 2) {
 			_guard.invalidate(AlignmentGuard::Reason::Configuration);
@@ -112,7 +113,25 @@ public:
 
 		if (armed) { ekf.lockMovingBaseInitialization(); }
 
-		if (!_enabled || armed || _guard.stage() == AlignmentGuard::Stage::Locked) { publish(now); return; }
+		if (armed || _guard.stage() == AlignmentGuard::Stage::Locked) { publish(now); return; }
+
+		if (_standalone_enabled && ground(now) && ekf.attitude_valid()
+		    && ekf.control_status_flags().tilt_align && ekf.control_status_flags().yaw_align
+		    && ekf.isLocalHorizontalPositionValid() && ekf.isLocalVerticalPositionValid()
+		    && ekf.isLocalVerticalVelocityValid() && ekf.fault_status().value == 0
+		    && ekf.state().quat_nominal.isAllFinite() && ekf.state().vel.isAllFinite()) {
+			_standalone_ready = true;
+			_status.ready = true;
+			_status.standalone = true;
+			_status.injected = false;
+			_status.reason = static_cast<uint8_t>(AlignmentGuard::Reason::None);
+			publish(now);
+			return;
+		}
+		if (_standalone_ready && (!ground(now) || armed)) { _standalone_ready = false; }
+
+		if (_standalone_ready) { publish(now); return; }
+		if (!_enabled) { publish(now); return; }
 
 		if (!_owner_current) { publish(now); return; }
 
@@ -403,6 +422,7 @@ public:
 		_status.native_yaw_align = ekf.control_status_flags().yaw_align;
 		_status.native_gnss_vel = ekf.control_status_flags().gnss_vel;
 		_status.native_gnss_yaw = ekf.control_status_flags().gnss_yaw;
+		_status.standalone = _standalone_ready;
 
 		if (_prepared && updated) {
 			if (!_guard.injected() && ekf.movingBaseInitializedSample() == _reference.sample) {
@@ -425,6 +445,22 @@ public:
 #if defined(CONFIG_EKF2_GNSS)
 				native_gnss_healthy = !(control.gnss_pos || control.gnss_vel) || ekf.gps_checks_passed();
 #endif
+				AlignmentGuard::Reason native_reason = AlignmentGuard::Reason::VerifyImu;
+				if (!fresh_status) {
+					native_reason = AlignmentGuard::Reason::VerifyTime;
+				} else if (!ekf.attitude_valid() || !control.yaw_align || ekf.fault_status().value != 0
+					   || !ekf.state().quat_nominal.isAllFinite()) {
+					native_reason = AlignmentGuard::Reason::VerifyImuAngle;
+				} else if (status.pre_flt_fail_innov_heading || status.pre_flt_fail_mag_field_disturbed) {
+					native_reason = AlignmentGuard::Reason::VerifyNavigationAngle;
+				} else if (!ekf.isLocalHorizontalPositionValid() || !ekf.isLocalVerticalPositionValid()
+					   || !ekf.isLocalVerticalVelocityValid() || control.fake_pos || control.valid_fake_pos
+					   || control.inertial_dead_reckoning || control.wind_dead_reckoning
+					   || !ekf.state().vel.isAllFinite() || !native_gnss_healthy
+					   || status.pre_flt_fail_innov_height || status.pre_flt_fail_innov_pos_horiz
+					   || status.pre_flt_fail_innov_vel_horiz || status.pre_flt_fail_innov_vel_vert) {
+					native_reason = AlignmentGuard::Reason::VerifyNavigationVelocity;
+				}
 				const bool healthy = fresh_status && ground(now) && ekf.attitude_valid() && control.yaw_align
 					&& ekf.fault_status().value == 0
 					&& !status.pre_flt_fail_innov_heading && !status.pre_flt_fail_innov_height
@@ -441,7 +477,7 @@ public:
 					_native_reset_known = true; _native_quat_reset = status.reset_count_quat;
 					_native_vel_reset = status.reset_count_vel_ne; _native_vz_reset = status.reset_count_vel_d;
 				}
-				_guard.verify_native(_last_sample, healthy, reset, _last_sample);
+				_guard.verify_native(_last_sample, healthy, reset, _last_sample, native_reason);
 			}
 
 		}
@@ -484,6 +520,8 @@ private:
 		       && _vehicle_status.arming_state != vehicle_status_s::ARMING_STATE_ARMED
 		       && _land.timestamp && now >= _land.timestamp && now - _land.timestamp < 3000000 && _land.landed;
 	}
+
+	void set_standalone_ready(bool ready) { _standalone_ready = ready; }
 
 	void collect(const estimator::imuSample &raw, bool clipped, uint64_t now, float yaw_offset_deg, bool native_imu_healthy, Ekf &ekf)
 	{
@@ -583,8 +621,8 @@ private:
 		_status.any_injected = any_injected().load();
 		_status.direct_warning = _guard.direct_warning();
 		_status.heading_fallback = _heading_fallback_used;
-		_status.ready = _enabled && _owner_current && ground(now) && now >= _last_sample
-				&& now - _last_sample < 500000 && _guard.ready(_last_sample);
+		_status.ready = _standalone_ready || (_enabled && _owner_current && ground(now) && now >= _last_sample
+				&& now - _last_sample < 500000 && _guard.ready(_last_sample));
 		estimator_selector_status_s selector{};
 		const bool selector_valid = _selector_sub.copy(&selector) && selector.timestamp && now >= selector.timestamp
 					    && now - selector.timestamp < 2000000;
@@ -634,5 +672,6 @@ private:
 	uint8_t _system{1}, _component{1};
 	bool _enabled{}, _owner_current{}, _prepared{}, _filter_started{}, _filter_fault{};
 	bool _reference_current{}, _heading_current{};
+	bool _standalone_ready{}, _standalone_enabled{};
 };
 } // namespace moving_base

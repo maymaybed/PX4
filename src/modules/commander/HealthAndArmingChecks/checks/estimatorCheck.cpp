@@ -151,6 +151,7 @@ void EstimatorChecks::checkMovingBase(const Context &context, Report &reporter)
 	// No name lookup or per-IMU parameter read is added.
 	_param_mb_al_en.update();
 	_param_mb_role.update();
+	_param_mb_standalone.update();
 
 	const bool enabled = _param_mb_al_en.get() && _param_mb_role.get() == 2;
 	moving_base_status_s status{};
@@ -177,7 +178,8 @@ void EstimatorChecks::checkMovingBase(const Context &context, Report &reporter)
 			       && status.gyro_device_id && status.gyro_device_id == sensor.gyro_device_id;
 	}
 
-	const bool ready = enabled && fresh && owns_primary && status.ready && status.injected;
+	const bool standalone = _param_mb_standalone.get() && _param_mb_role.get() == 2 && fresh && status.standalone;
+	const bool ready = (enabled && fresh && owns_primary && status.ready && status.injected) || standalone;
 
 	if (!ready) {
 		const uint8_t reason = !enabled ? static_cast<uint8_t>(moving_base::AlignmentGuard::Reason::Configuration) :

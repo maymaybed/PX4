@@ -857,10 +857,11 @@ void EKF2::Run()
 #if defined(CONFIG_EKF2_MOVING_BASE)
 		moving_base::Initializer *initializer = nullptr;
 		const bool mb_enabled = _param_mb_al_en.get() && _param_mb_role.get() == 2;
+		const bool standalone_enabled = _param_mb_standalone.get() && _param_mb_role.get() == 2;
 		const hrt_abstime mb_interval = _mb_diagnostics_only ? 100_ms :
 					       (_mb_initializer && _mb_initializer->injected() ? 20_ms : 0);
 
-		if ((mb_enabled || _mb_participated) && (!mb_interval || now >= _mb_diagnostics_last + mb_interval)) {
+		if ((mb_enabled || standalone_enabled || _mb_participated) && (!mb_interval || now >= _mb_diagnostics_last + mb_interval)) {
 			_mb_diagnostics_last = now;
 			initializer = _mb_initializer;
 			if (initializer) {
@@ -868,6 +869,7 @@ void EKF2::Run()
 				initializer->configure(_param_mb_al_en.get(), _param_mb_role.get() == 2,
 						       _param_mb_al_budget.get(), _param_mb_src_sys.get(), _param_mb_src_comp.get(),
 						       _param_mb_hdg_mode.get());
+				initializer->set_standalone_enabled(_param_mb_standalone.get());
 				// 所有实例各自对准；选择器切换不重置已运行实例，也不复制其他实例的状态。
 				const bool bound = initializer->bind(_instance, _device_id_gyro, _multi_mode);
 				_ekf.enableMovingBaseInitialization(mb_enabled && bound);

@@ -538,6 +538,7 @@ private:
 		(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
 		(ParamInt<px4::params::MB_AL_BUDGET>) _param_mb_al_budget,
 		(ParamInt<px4::params::MB_HDG_MODE>) _param_mb_hdg_mode,
+		(ParamBool<px4::params::MB_STANDALONE>) _param_mb_standalone,
 		(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
 		(ParamInt<px4::params::MB_SRC_SYS>) _param_mb_src_sys,
 		(ParamInt<px4::params::MB_SRC_COMP>) _param_mb_src_comp,

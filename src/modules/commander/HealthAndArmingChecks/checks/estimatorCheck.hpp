@@ -127,6 +127,7 @@ private:
 #if defined(CONFIG_EKF2_MOVING_BASE)
 					(ParamBool<px4::params::MB_AL_EN>) _param_mb_al_en,
 					(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+					(ParamBool<px4::params::MB_STANDALONE>) _param_mb_standalone,
 #endif
 					(ParamInt<px4::params::SENS_IMU_MODE>) _param_sens_imu_mode,
 					(ParamInt<px4::params::COM_ARM_MAG_STR>) _param_com_arm_mag_str,

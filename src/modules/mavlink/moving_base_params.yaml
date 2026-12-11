@@ -184,6 +184,17 @@ parameters:
             type: boolean
             default: false
             reboot_required: true
+        MB_STANDALONE:
+            description:
+                short: 【机载】静止时允许自主初始化
+                long: |
+                    仅机载生效（MB_ROLE=2），默认关闭。
+                    启用后，机载在确认静止、未解锁且原生EKF已建立有效姿态和导航状态时，可不等待车载参考与动平台时间同步。
+                    该路径复用PX4原生EKF及原生传感器检查，不注入MB初值；状态会明确标记为自主就绪。
+                    原生解锁检查仍完整生效。仅在静止上电时判定；运动启动不使用此路径。
+            type: boolean
+            default: false
+            reboot_required: true
         MB_HDG_MODE:
             description:
                 short: 【机载】机载初始化航向模式
