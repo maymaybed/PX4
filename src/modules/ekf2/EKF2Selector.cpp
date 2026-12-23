@@ -295,7 +295,11 @@ bool EKF2Selector::UpdateErrorScores()
 
 			_instance[i].combined_test_ratio = combined_test_ratio;
 
-			const bool healthy = (status.filter_fault_flags == 0) && (combined_test_ratio > 0.f);
+			bool healthy = (status.filter_fault_flags == 0) && (combined_test_ratio > 0.f);
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			// MB cold-start identity reports are not healthy navigation outputs.
+			if (_param_mb_role.get() == 2) { healthy &= (status.solution_status_flags & 1u) != 0; }
+#endif
 			_instance[i].healthy.set_state_and_update(healthy, status.timestamp);
 
 			_instance[i].warning = (combined_test_ratio >= 1.f);

@@ -708,12 +708,13 @@ void Ekf::resetQuatStateYaw(float yaw, float yaw_variance)
 	// update the rotation matrix using the new yaw value
 	_R_to_earth = updateYawInRotMat(yaw, Dcmf(_state.quat_nominal));
 
-	// calculate the amount that the quaternion has changed by
-	const Quatf quat_after_reset(_R_to_earth);
-	const Quatf q_error((quat_after_reset * quat_before_reset.inversed()).normalized());
+	_state.quat_nominal = Quatf(_R_to_earth);
+	propagateQuatReset(quat_before_reset);
+}
 
-	// update quaternion states
-	_state.quat_nominal = quat_after_reset;
+void Ekf::propagateQuatReset(const Quatf &quat_before_reset)
+{
+	const Quatf q_error((_state.quat_nominal * quat_before_reset.inversed()).normalized());
 
 	// add the reset amount to the output observer buffered data
 	_output_predictor.resetQuaternion(q_error);

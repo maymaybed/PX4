@@ -1,0 +1,147 @@
+# 移动平台起飞参数独立登记，复用现有MAVLink实例和串口参数。
+# 参数名称统一使用MB_前缀；角色和配置变更均在重启后生效。
+module_name: Moving Base
+
+parameters:
+    - group: MovingBase 动平台
+      definitions:
+        MB_ROLE:
+            description:
+                short: 【公共】移动平台设备角色
+                long: |
+                    公共：选择设备角色。
+                    0 关闭，1 车载，2 机载。随动起飞由 MB_TKO_FOLLOW 单独控制。
+                    车载以50 Hz发送参考，组件编号须为1。机载以10 Hz请求时间同步。
+                    机载自动启用地面初始化及解锁检查，初始化未通过时禁止解锁。
+                    接收超时200 ms后，注入前需等待有效参考恢复并重新对准，注入后由原生EKF复核。
+                    所有MB_参数统一显示；公共参数用于车机两端，专用参数仅在对应角色生效。
+                    保存角色或配置后重启，并在地面站重新加载参数。
+                    此参数不替代解锁检查，也不表示导航已完成初始化。
+            type: enum
+            values:
+                0: 关闭
+                1: 车载
+                2: 机载
+            default: 0
+            reboot_required: true
+
+        MB_MAV_INST:
+            description:
+                short: 【公共】专用MAVLink配置实例
+                long: |
+                    公共：车载发送端与机载接收端均使用。
+                    选择MAV_0、MAV_1或MAV_2配置实例，不是mavlink status中的运行编号。
+                    物理端口由对应MAV_x_CONFIG选择，消息模式使用Custom。
+                    支持有线或透明无线串口数传；一车多机时链路须支持双向一对多，不能将TTL串口直接并联。
+                    波特率、流控和带宽继续使用现有SER_TELx_BAUD、MAV_x_FLOW_CTRL和MAV_x_RATE。
+                    车机链路只使用一个专用串口实例，不选择USB或以太网链路。
+            type: enum
+            values:
+                0: MAV_0配置实例
+                1: MAV_1配置实例
+                2: MAV_2配置实例
+            default: 2
+            reboot_required: true
+
+        MB_SRC_SYS:
+            description:
+                short: 【机载】可信车载端系统编号
+                long: |
+                    仅机载生效（MB_ROLE=2），车载端忽略。
+                    接受参考数据的车载端MAVLink系统编号，须与车载端MAV_SYS_ID一致。
+                    同一车载下各机载设置相同来源编号；车载及所有机载各自MAV_SYS_ID必须唯一。
+                    应与机载端自身系统编号不同，0不作为任意来源通配值。
+                    仅在MB_ROLE为2时使用。
+            type: int32
+            min: 1
+            max: 255
+            default: 1
+            reboot_required: true
+
+        MB_LEV_X:
+            description:
+                short: 【机载】车载参考点至机载IMU的前向杆臂
+                long: |
+                    仅机载生效（MB_ROLE=2），车载端忽略。
+                    从车载参考速度对应点指向机载IMU，表达在车载FRD坐标系，单位米。
+                    X前正、Y右正、Z下正；机载IMU较高时Z为负。
+                    仅角色2在时间对齐后补偿参考速度，不改变原始接收数据或导航EKF。
+                    三轴全零保留原行为。手动测量与离线标定使用相同参数，修改后重启生效。
+            type: float
+            min: -20
+            max: 20
+            unit: m
+            decimal: 4
+            default: 0.0
+            reboot_required: true
+
+        MB_LEV_Y:
+            description:
+                short: 【机载】车载参考点至机载IMU的右向杆臂
+                long: |
+                    仅机载生效（MB_ROLE=2），车载端忽略。
+                    从车载参考速度对应点指向机载IMU，表达在车载FRD坐标系，单位米。
+                    X前正、Y右正、Z下正；机载IMU较高时Z为负。
+                    仅角色2在时间对齐后补偿参考速度，不改变原始接收数据或导航EKF。
+                    三轴全零保留原行为。手动测量与离线标定使用相同参数，修改后重启生效。
+            type: float
+            min: -20
+            max: 20
+            unit: m
+            decimal: 4
+            default: 0.0
+            reboot_required: true
+
+        MB_LEV_Z:
+            description:
+                short: 【机载】车载参考点至机载IMU的下向杆臂
+                long: |
+                    仅机载生效（MB_ROLE=2），车载端忽略。
+                    从车载参考速度对应点指向机载IMU，表达在车载FRD坐标系，单位米。
+                    X前正、Y右正、Z下正；机载IMU较高时Z为负。
+                    仅角色2在时间对齐后补偿参考速度，不改变原始接收数据或导航EKF。
+                    三轴全零保留原行为。手动测量与离线标定使用相同参数，修改后重启生效。
+            type: float
+            min: -20
+            max: 20
+            unit: m
+            decimal: 4
+            default: 0.0
+            reboot_required: true
+
+        MB_STANDALONE:
+            description:
+                short: 【机载】静止时允许自主初始化
+                long: |
+                    仅机载生效（MB_ROLE=2），默认关闭。
+                    启用后，机载在确认静止、未解锁且原生EKF已建立有效姿态和导航状态时，可不等待车载参考与动平台时间同步。
+                    该路径复用PX4原生EKF及原生传感器检查，不注入MB初值；状态会明确标记为自主就绪。
+                    原生解锁检查仍完整生效。仅在静止上电时判定；运动启动不使用此路径。
+            type: boolean
+            default: false
+            reboot_required: true
+        MB_HDG_MODE:
+            description:
+                short: 【机载】机载初始化航向模式
+                long: |
+                    仅机载生效（MB_ROLE=2），车载端忽略。
+                    仅MB_ROLE=2时使用，修改后地面重启生效。
+                    0要求机载双天线航向通过本实例原生GNSS质量与航向准入判据，MB不另设航向精度上限。
+                    1优先使用双天线；双天线不可用时，地面未解锁且原生磁航向健康时允许降级，兼容静止和运动。
+                    不要求原生静止标志或车载速度接近零；仍须通过候选连续性与稳定窗口。
+                    备用航向取自本实例EKF预测到当前延迟IMU端点的状态，使用原生健康判据及真实方差；双天线与磁航向均不另设MB精度门限。仅用作初值，注入后由原生EKF接管。
+                    降级仅替换机载航向来源，不代替车载有效姿态、速度、时间同步、杆臂条件或原生解锁检查。
+                    注入前航向来源切换须重新积累；注入后按原生EKF状态等待收敛，不持续绑定初始航向来源。
+                    使用备用航向会持续报告警告，仍须完整注入后复核。
+                    2同向平行安装直接模式：必须确认两块飞控前向一致且安装平面平行。
+                    机载原生倾角有效时优先保留，否则组合车载横滚/俯仰和机载有效双天线航向，不使用车载航向转换倾角。
+                    2不允许磁航向降级，可用于静止或运动初始化；不跳过滤波、时效、速度或注入后复核。
+                    非零杆臂补偿仍要求完整车载姿态等补偿条件，本模式不放宽接收端速度有效性。
+                    不同向或不平行安装不得使用2，否则可能产生错误初始姿态。
+            type: enum
+            values:
+                0: 严格双天线航向
+                1: 允许原生磁航向备用
+                2: 同向平行安装直接模式
+            default: 0
+            reboot_required: true

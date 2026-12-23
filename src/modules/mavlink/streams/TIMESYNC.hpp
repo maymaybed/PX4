@@ -62,6 +62,16 @@ private:
 		msg.tc1 = 0;
 		msg.ts1 = hrt_absolute_time() * 1000; // boot time in nanoseconds
 
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+		// 多机共享链路：机载只请求所配置车载，普通实例保留原生广播行为。
+		if (_mavlink->moving_base_receiver_enabled()) {
+			// 目标字段属于MAVLink 2扩展，不能以v1发成无目标广播请求。
+			msg.target_system = _mavlink->moving_base_source_system();
+			msg.target_component = _mavlink->moving_base_source_component();
+			_mavlink->moving_base_timesync_request(msg.ts1);
+		}
+#endif
+
 		mavlink_msg_timesync_send_struct(_mavlink->get_channel(), &msg);
 
 		return true;

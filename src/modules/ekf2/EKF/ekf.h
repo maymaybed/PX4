@@ -90,6 +90,41 @@ public:
 	// should be called every time new data is pushed into the filter
 	bool update();
 
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	// Queue a one-shot reset for the exact next delayed IMU sample. The wrapper
+	// additionally checks unarmed/landed state and native EKF convergence.
+	bool requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const Vector3f &velocity,
+					     float heading_accuracy, bool native_heading = false);
+	uint64_t movingBaseInitializedSample() const { return _mb_initialized_sample; }
+	const Quatf &movingBaseAppliedQuaternion() const { return _mb_applied_q; }
+	const Vector3f &movingBaseAppliedVelocity() const { return _mb_applied_velocity; }
+	bool movingBaseImuReady() const { return _imu_updated; }
+	// Read-only prediction to the pending delayed IMU endpoint; never writes EKF state.
+	Quatf movingBasePredictedQuaternion() const { return predictQuaternion(_imu_buffer.get_oldest()); }
+	bool movingBaseGpsVelocityActive() const
+	{
+		return _control_status.flags.gps && (_params.gnss_ctrl & static_cast<int32_t>(GnssCtrl::VEL));
+	}
+	void updateMovingBaseGnssChecks();
+	bool movingBaseGnssHeadingReady() const;
+	float movingBaseGnssHeadingUncertainty(float reported) const
+	{
+#if defined(CONFIG_EKF2_GNSS) && defined(CONFIG_EKF2_GNSS_YAW)
+		return fmaxf(PX4_ISFINITE(reported) ? reported : 0.f, _params.gps_heading_noise);
+#else
+		(void)reported;
+		return NAN;
+#endif
+	}
+	void enableMovingBaseInitialization(bool enabled)
+	{
+		_mb_enabled = enabled;
+
+		if (!enabled) { _mb_pending.sample = 0; }
+	}
+	void lockMovingBaseInitialization() { _mb_locked = true; _mb_pending.sample = 0; }
+#endif
+
 	const StateSample &state() const { return _state; }
 
 #if defined(CONFIG_EKF2_BAROMETER)
@@ -512,6 +547,23 @@ public:
 	friend class AuxGlobalPosition;
 
 private:
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	bool applyMovingBaseInitialization(uint64_t sample);
+	struct {
+		uint64_t sample{};
+		Quatf q{};
+		Vector3f velocity{};
+		float heading_accuracy{};
+		bool native_heading{};
+	} _mb_pending{};
+	uint64_t _mb_initialized_sample{};
+	Quatf _mb_applied_q{};
+	Vector3f _mb_applied_velocity{};
+	bool _mb_locked{};
+	bool _mb_enabled{};
+#endif
+
+	void propagateQuatReset(const Quatf &quat_before_reset);
 
 	// set the internal states and status to their default value
 	void reset();
@@ -737,6 +789,7 @@ private:
 	void initialiseCovariance();
 
 	// predict ekf state
+	Quatf predictQuaternion(const imuSample &imu_delayed) const;
 	void predictState(const imuSample &imu_delayed);
 
 	// predict ekf covariance
@@ -956,6 +1009,7 @@ private:
 	Vector3f calcEarthRateNED(float lat_rad) const;
 
 	// Control the filter fusion modes
+	void updateSystemFlags(uint64_t time_us);
 	void controlFusionModes(const imuSample &imu_delayed);
 
 #if defined(CONFIG_EKF2_EXTERNAL_VISION)

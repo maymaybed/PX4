@@ -351,6 +351,15 @@ public:
 	void			handle_message(const mavlink_message_t *msg);
 
 	int			get_instance_id() const { return _instance_id; }
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	// 推流热路径仅读缓存；启动和既有参数更新路径负责刷新。
+	bool moving_base_transmitter_enabled() const { return _moving_base_transmitter_enabled.load(); }
+	bool moving_base_receiver_enabled() const { return _moving_base_receiver_enabled.load(); }
+	void moving_base_timesync_request(uint64_t token);
+	uint8_t moving_base_source_system() const { return _moving_base_source_system; }
+	uint8_t moving_base_source_component() const { return MAV_COMP_ID_AUTOPILOT1; }
+	int32_t moving_base_imu_mode() const { return _moving_base_imu_mode; }
+#endif
 
 	/**
 	 * Enable / disable hardware flow control.
@@ -524,6 +533,19 @@ private:
 	MavlinkReceiver 	_receiver;
 
 	int			_instance_id{-1};
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	int _moving_base_config_instance{-1};
+	px4::atomic_bool _moving_base_transmitter_enabled{false};
+	px4::atomic_bool _moving_base_receiver_enabled{false};
+	int32_t _moving_base_receiver_timesync_rate{0};
+	uint8_t _moving_base_source_system{0};
+	void update_moving_base_roles();
+	void configure_moving_base_streams();
+	param_t _moving_base_role_param{PARAM_INVALID};
+	param_t _moving_base_instance_param{PARAM_INVALID};
+	param_t _moving_base_imu_mode_param{PARAM_INVALID};
+	int32_t _moving_base_imu_mode{-1};
+#endif
 	int			_task_id{-1};
 
 	px4::atomic_bool	_task_should_exit{false};

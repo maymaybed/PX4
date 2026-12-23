@@ -32,6 +32,20 @@ serial_config:
         then
             set MAV_ARGS "${MAV_ARGS} -z"
         fi
+        # 专用串口传入配置编号，不使用运行实例编号。
+        if param compare -s MB_ROLE 1 2
+        then
+            if param compare -s MB_MAV_INST ${i}
+            then
+                if [ $SERIAL_DEV != ethernet ]
+                then
+                    if param compare MAV_${i}_MODE 1
+                    then
+                        set MAV_ARGS "${MAV_ARGS} -I ${i}"
+                    fi
+                fi
+            fi
+        fi
         mavlink start ${MAV_ARGS} -x
       port_config_param:
         name: MAV_${i}_CONFIG

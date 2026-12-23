@@ -1,0 +1,40 @@
+#!/bin/sh
+# 标记统一参数组，供地面站常规参数下载使用。
+# param touch仅设置使用标记；以下检查也不改参数值、不写串口配置、不启动任务。
+# 角色与配置修改后仍须重启；地面站可能需要重新加载参数元数据。
+
+# 统一显示全部MovingBase参数，便于核对与切换角色。
+# 仅改变参数可见性；实际功能仍由C++中的角色与实例判据控制。
+param touch MB_ROLE MB_MAV_INST MB_SRC_SYS
+param touch MB_LEV_X MB_LEV_Y MB_LEV_Z MB_STANDALONE MB_HDG_MODE
+
+if param compare -s MB_ROLE 1 2
+then
+	if param compare -s MB_MAV_INST 0 1 2
+	then
+		if param compare -s MB_MAV_INST 0
+		then
+			set MB_I 0
+		fi
+		if param compare -s MB_MAV_INST 1
+		then
+			set MB_I 1
+		fi
+		if param compare -s MB_MAV_INST 2
+		then
+			set MB_I 2
+		fi
+		if param compare MAV_${MB_I}_CONFIG 0
+		then
+			echo "WARN [moving_base] MAV_${MB_I}_CONFIG disabled"
+		else
+			if ! param compare MAV_${MB_I}_MODE 1
+			then
+				echo "WARN [moving_base] set MAV_${MB_I}_MODE=1 (Custom)"
+			fi
+		fi
+		unset MB_I
+	else
+		echo "WARN [moving_base] invalid MB_MAV_INST"
+	fi
+fi

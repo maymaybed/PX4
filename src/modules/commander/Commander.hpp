@@ -43,6 +43,12 @@
 #include "Safety.hpp"
 #include "UserModeIntention.hpp"
 #include "worker_thread.hpp"
+#if defined(CONFIG_EKF2_MOVING_BASE)
+# include "../ekf2/moving_base/MovingBaseAlignment.hpp"
+# include <uORB/topics/moving_base_status.h>
+# include <uORB/topics/estimator_selector_status.h>
+# include <uORB/topics/sensor_selection.h>
+#endif
 
 #include <lib/controllib/blocks.hpp>
 #include <lib/hysteresis/hysteresis.h>
@@ -195,6 +201,19 @@ private:
 	void updateParameters();
 
 	void checkAndInformReadyForTakeoff();
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	void informMovingBaseProgress();
+	uORB::Subscription _mb_init_sub{ORB_ID(moving_base_init_status)};
+	uORB::Subscription _mb_selector_sub{ORB_ID(estimator_selector_status)};
+	uORB::Subscription _mb_sensor_sub{ORB_ID(sensor_selection)};
+	MovingBaseTakeoffReminder _mb_reminder;
+	bool _mb_notice_active{false};
+	bool _mb_heading_fallback_warned{false};
+	uint64_t _mb_direct_warned_sample{};
+	uint64_t _mb_reason_notice_time{};
+	uint32_t _mb_reason_notified[8]{}; // 故障通知位图；仅重启清零，不影响故障状态。
+	uint32_t _mb_waiting_notified[8]{}; // 等待单独去重，避免启动等待吞掉后续真实异常提醒。
+#endif
 
 	void handleCommandsFromModeExecutors();
 
@@ -327,6 +346,10 @@ private:
 	param_t _param_rc_map_fltmode{PARAM_INVALID};
 
 	DEFINE_PARAMETERS(
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+		(ParamInt<px4::params::SENS_IMU_MODE>) _param_sens_imu_mode,
+#endif
 
 		(ParamFloat<px4::params::COM_DISARM_LAND>)  _param_com_disarm_land,
 		(ParamFloat<px4::params::COM_DISARM_PRFLT>) _param_com_disarm_preflight,

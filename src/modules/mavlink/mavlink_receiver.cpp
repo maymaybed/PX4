@@ -60,6 +60,9 @@
 #include "mavlink_command_sender.h"
 #include "mavlink_main.h"
 #include "mavlink_receiver.h"
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+#include "moving_base/MovingBaseReceiver.hpp"
+#endif
 
 #include <lib/drivers/device/Device.hpp> // For DeviceId union
 
@@ -71,6 +74,10 @@
 
 MavlinkReceiver::~MavlinkReceiver()
 {
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	delete _moving_base_receiver;
+	pthread_mutex_destroy(&_mb_lock);
+#endif
 	delete _tune_publisher;
 	delete _px4_accel;
 	delete _px4_gyro;
@@ -3169,7 +3176,12 @@ MavlinkReceiver::run()
 						_mavlink_log_handler.handle_message(&msg);
 
 						/* handle packet with timesync component */
-						_mavlink_timesync.handle_message(&msg);
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+						if (!handle_moving_base_message(&msg))
+#endif
+						{
+							_mavlink_timesync.handle_message(&msg);
+						}
 
 						/* handle packet with parent object */
 						_mavlink->handle_message(&msg);
@@ -3217,6 +3229,10 @@ MavlinkReceiver::run()
 		}
 
 		const hrt_abstime t = hrt_absolute_time();
+
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+		poll_moving_base(t);
+#endif
 
 		CheckHeartbeats(t);
 
@@ -3460,3 +3476,92 @@ void MavlinkReceiver::stop()
 	_should_exit.store(true);
 	pthread_join(_thread, nullptr);
 }
+
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+void MavlinkReceiver::configure_moving_base(uint8_t sys, uint8_t comp, uint64_t timeout)
+{
+	// 仅在sender启动阶段、receiver线程启动前分配；普通角色不构造订阅/发布者。
+	if (!_moving_base_receiver) { _moving_base_receiver = new MovingBaseReceiver(sys, comp, timeout); }
+}
+
+void MavlinkReceiver::moving_base_timesync_request(uint64_t token)
+{
+	// sender/receiver共享pending token，由专用互斥锁保护。
+	pthread_mutex_lock(&_mb_lock);
+	if (_moving_base_receiver) { _moving_base_receiver->request(token); }
+	pthread_mutex_unlock(&_mb_lock);
+}
+
+bool MavlinkReceiver::handle_moving_base_message(const mavlink_message_t *msg)
+{
+	if (msg->msgid == MAVLINK_MSG_ID_MOVING_BASE_REPORT) {
+		// 无机载白名单：仅在车载专用链路展示发给本车的通知，不写估计器或解锁状态。
+		if (_mavlink->moving_base_transmitter_enabled()) {
+			mavlink_moving_base_report_t report{};
+			mavlink_msg_moving_base_report_decode(msg, &report);
+			if (report.target_system == mavlink_system.sysid && report.target_component == mavlink_system.compid
+			    && report.protocol_version == 1 && report.time_boot_us && msg->sysid != 0 && msg->sysid != mavlink_system.sysid
+			    && (report.stage <= 6 || report.stage == 255) && !(report.flags & ~15)) {
+				const char *state = (report.flags & 8) ? "armed" : !(report.flags & 1) ? "status unavailable"
+						    : (report.flags & 6) == 6 ? "verified; preflight passed"
+						    : (report.flags & 2) ? "aligned; preflight pending" : "initialization pending";
+				char text[100];
+				snprintf(text, sizeof(text), "MB aircraft %u/%u: %s (stage %u reason %u)",
+					 unsigned(msg->sysid), unsigned(msg->compid), state, unsigned(report.stage), unsigned(report.reason));
+				_mavlink->send_statustext_info(text);
+			}
+		}
+		return true;
+	}
+	if (msg->msgid != MAVLINK_MSG_ID_MOVING_BASE_REFERENCE && msg->msgid != MAVLINK_MSG_ID_TIMESYNC) { return false; }
+	mavlink_timesync_t timesync{};
+	if (msg->msgid == MAVLINK_MSG_ID_TIMESYNC
+	    && (_mavlink->moving_base_transmitter_enabled() || _mavlink->moving_base_receiver_enabled())) {
+		mavlink_msg_timesync_decode(msg, &timesync);
+		const bool addressed = (timesync.target_system == 0 || timesync.target_system == mavlink_system.sysid)
+				       && (timesync.target_component == 0 || timesync.target_component == mavlink_system.compid);
+		// 广播介质上，别机定向包直接忽略，不污染本机同步状态或拒绝计数。
+		if (!addressed) { return true; }
+		// 车载只响应请求，不消费任何机载时钟应答；应答目标由原生处理器按请求源设置。
+		if (_mavlink->moving_base_transmitter_enabled()) { return timesync.tc1 != 0; }
+	}
+	if (!_moving_base_receiver) { return false; }
+	pthread_mutex_lock(&_mb_lock);
+	const uint64_t now = hrt_absolute_time();
+	if (!_mavlink->moving_base_receiver_enabled()) {
+		_moving_base_receiver->poll(now, false);
+		pthread_mutex_unlock(&_mb_lock); return false;
+	}
+	bool suppress_timesync = false;
+	if (msg->msgid == MAVLINK_MSG_ID_MOVING_BASE_REFERENCE) {
+		mavlink_moving_base_reference_t m{};
+		mavlink_msg_moving_base_reference_decode(msg, &m);
+		moving_base::Reference r{};
+		r.publication = m.time_boot_us; r.attitude = m.attitude_sample_us; r.velocity = m.velocity_sample_us; r.angular = m.angular_velocity_sample_us;
+		std::memcpy(r.q, m.q, sizeof(r.q)); std::memcpy(r.v, m.velocity, sizeof(r.v)); std::memcpy(r.w, m.angular_velocity, sizeof(r.w));
+		r.version = m.protocol_version; r.flags = m.validity_flags; r.quat_reset = m.quat_reset_counter;
+		r.vxy_reset = m.vxy_reset_counter; r.vz_reset = m.vz_reset_counter; r.estimator = m.estimator_instance;
+		_moving_base_receiver->receive(msg->sysid, msg->compid, r, now);
+	} else if (msg->msgid == MAVLINK_MSG_ID_TIMESYNC) {
+		const auto &m = timesync;
+		const bool trusted = _moving_base_receiver->source(msg->sysid, msg->compid);
+		// 仅配置车载的应答且命中本机请求token，才能更新本机时钟。
+		// 普通对端发给本机的请求仍由原生处理器应答。
+		suppress_timesync = m.tc1 != 0 && !trusted;
+		if (!trusted && m.tc1 != 0) { _moving_base_receiver->reject_sync(now); }
+		if (trusted && m.tc1 != 0) {
+			suppress_timesync = !_moving_base_receiver->sync(msg->sysid, msg->compid, m.tc1, m.ts1, now);
+		}
+	}
+	pthread_mutex_unlock(&_mb_lock); return suppress_timesync;
+}
+
+void MavlinkReceiver::poll_moving_base(uint64_t now)
+{
+	if (_moving_base_receiver) {
+		pthread_mutex_lock(&_mb_lock);
+		_moving_base_receiver->poll(now, _mavlink->moving_base_receiver_enabled());
+		pthread_mutex_unlock(&_mb_lock);
+	}
+}
+#endif

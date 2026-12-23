@@ -226,10 +226,21 @@ EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
 	_estimator_states_pub.advertise();
 	_estimator_status_flags_pub.advertise();
 	_estimator_status_pub.advertise();
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	// 每个EKF实例在构造期分配自己的对准状态；角色0/1不分配，IMU热路径不分配。
+	if (_param_mb_role.get() == 2) {
+		_mb_initializer = new moving_base::Initializer();
+		if (!_mb_initializer) { PX4_ERR("MB initializer allocation failed; restart EKF on ground"); }
+	}
+
+#endif
 }
 
 EKF2::~EKF2()
 {
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	delete _mb_initializer;
+#endif
 	perf_free(_ekf_update_perf);
 	perf_free(_msg_missed_imu_perf);
 }
@@ -386,6 +397,16 @@ int EKF2::print_status(bool verbose)
 		     _ekf.local_position_is_valid(), _ekf.global_position_is_valid());
 
 	perf_print_counter(_ekf_update_perf);
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	PX4_INFO_RAW("ekf2:%d moving-base seed: %llu\n", _instance,
+		     (unsigned long long)_ekf.movingBaseInitializedSample());
+	if (_mb_initializer) {
+		const auto &status = _mb_initializer->status();
+		PX4_INFO_RAW("ekf2:%d MB stage: %u reason: %u ready: %d gyro: %u\n", _instance,
+			     unsigned(status.stage), unsigned(status.reason), status.ready, unsigned(status.gyro_device_id));
+	}
+#endif
+
 	perf_print_counter(_msg_missed_imu_perf);
 
 	if (verbose) {
@@ -504,6 +525,9 @@ void EKF2::Run()
 	}
 
 	bool imu_updated = false;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	bool moving_base_clipped = false;
+#endif
 	imuSample imu_sample_new {};
 
 	hrt_abstime imu_dt = 0; // for tracking time slip later
@@ -521,6 +545,9 @@ void EKF2::Run()
 
 		if (imu_updated) {
 			imu_sample_new.time_us = imu.timestamp_sample;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			moving_base_clipped = imu.delta_angle_clipping || imu.delta_velocity_clipping;
+#endif
 			imu_sample_new.delta_ang_dt = imu.delta_angle_dt * 1.e-6f;
 			imu_sample_new.delta_ang = Vector3f{imu.delta_angle};
 			imu_sample_new.delta_vel_dt = imu.delta_velocity_dt * 1.e-6f;
@@ -582,6 +609,9 @@ void EKF2::Run()
 
 		if (imu_updated) {
 			imu_sample_new.time_us = sensor_combined.timestamp;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			moving_base_clipped = sensor_combined.gyro_clipping || sensor_combined.accelerometer_clipping;
+#endif
 			imu_sample_new.delta_ang_dt = sensor_combined.gyro_integral_dt * 1.e-6f;
 			imu_sample_new.delta_ang = Vector3f{sensor_combined.gyro_rad} * imu_sample_new.delta_ang_dt;
 			imu_sample_new.delta_vel_dt = sensor_combined.accelerometer_integral_dt * 1.e-6f;
@@ -699,11 +729,51 @@ void EKF2::Run()
 #endif // CONFIG_EKF2_RANGE_FINDER
 		UpdateSystemFlagsSample(ekf2_timestamps);
 
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		moving_base::Initializer *initializer = nullptr;
+		const bool mb_enabled = _param_mb_role.get() == 2;
+		const hrt_abstime mb_interval = (!mb_enabled || _mb_diagnostics_only) ? 100_ms :
+					       (_mb_initializer && _mb_initializer->injected() ? 20_ms : 0);
+
+		if ((mb_enabled || _mb_participated) && (!mb_interval || now >= _mb_diagnostics_last + mb_interval)) {
+			_mb_diagnostics_last = now;
+			initializer = _mb_initializer;
+			if (initializer) {
+				_mb_participated = mb_enabled || initializer->injected();
+				initializer->configure(mb_enabled, _param_mb_src_sys.get(), _param_mb_hdg_mode.get(),
+						       _param_mb_standalone.get());
+				// 所有实例各自对准；选择器切换不重置已运行实例，也不复制其他实例的状态。
+				const bool bound = initializer->bind(_instance, _device_id_gyro, _multi_mode);
+				_ekf.enableMovingBaseInitialization(mb_enabled && bound);
+				initializer->prepare(_ekf, imu_sample_new, _device_id_gyro, moving_base_clipped);
+				_mb_diagnostics_only = initializer->diagnostics_only();
+				if (!initializer->prepared()) { initializer = nullptr; }
+			} else {
+				_ekf.enableMovingBaseInitialization(false);
+			}
+		}
+#endif
+
 		// run the EKF update and output
 		const hrt_abstime ekf_update_start = hrt_absolute_time();
 
-		if (_ekf.update()) {
-			perf_set_elapsed(_ekf_update_perf, hrt_elapsed_time(&ekf_update_start));
+		const bool ekf_updated = _ekf.update();
+
+		if (ekf_updated) { perf_set_elapsed(_ekf_update_perf, hrt_elapsed_time(&ekf_update_start)); }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		if (initializer) { initializer->finish(_ekf, hrt_absolute_time(), ekf_updated); }
+
+		// Let the native selector discover real IMU identity even when moving
+		// motion prevents static initialization. No valid attitude is advertised.
+		if (_multi_mode && mb_enabled && !ekf_updated && !_ekf.attitude_valid()
+		    && now >= _mb_bootstrap_status_last + 20_ms) {
+			PublishStatus(now);
+			_mb_bootstrap_status_last = now;
+		}
+#endif
+
+		if (ekf_updated) {
 
 			PublishLocalPosition(now);
 			PublishOdometry(now, imu_sample_new);

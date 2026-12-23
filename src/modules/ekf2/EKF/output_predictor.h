@@ -52,6 +52,12 @@ public:
 	~OutputPredictor() = default;
 
 	// modify output filter to match the the EKF state at the fusion time horizon
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	void collectMovingBaseOutput();
+	bool hasMovingBaseOutput(uint64_t sample);
+	void alignMovingBaseOutput(uint64_t sample, const matrix::Quatf &q, const matrix::Vector3f &velocity,
+				   const matrix::Vector3f &position);
+#endif
 	void alignOutputFilter(const matrix::Quatf &quat_state, const matrix::Vector3f &vel_state,
 			       const matrix::Vector3f &pos_state);
 	/*

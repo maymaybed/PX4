@@ -13,6 +13,15 @@ depends on MODULES_EKF2
 	---help---
 		ekf2 status verbose output.
 
+config EKF2_MOVING_BASE
+	bool "moving-base ground initialization"
+	default n
+	depends on MODULES_EKF2 && MODULES_MAVLINK && EKF2_GNSS && EKF2_GNSS_YAW
+	depends on !BOARD_CONSTRAINED_MEMORY && !BOARD_CONSTRAINED_FLASH
+	---help---
+		Optional per-instance ground initialization. Runtime default is disabled.
+		Does not provide in-flight moving-base aiding or backup estimator takeover.
+
 menuconfig EKF2_MULTI_INSTANCE
 depends on MODULES_EKF2
         bool "multi-EKF support"

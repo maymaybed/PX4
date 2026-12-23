@@ -32,6 +32,9 @@
  ****************************************************************************/
 
 #include "estimatorCheck.hpp"
+#if defined(CONFIG_EKF2_MOVING_BASE)
+# include "../../../ekf2/moving_base/MovingBaseAlignment.hpp"
+#endif
 
 using namespace time_literals;
 
@@ -46,6 +49,9 @@ EstimatorChecks::EstimatorChecks()
 
 void EstimatorChecks::checkAndReport(const Context &context, Report &reporter)
 {
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	checkMovingBase(context, reporter);
+#endif
 	sensor_gps_s vehicle_gps_position;
 
 	if (_vehicle_gps_position_sub.copy(&vehicle_gps_position)) {
@@ -125,6 +131,81 @@ void EstimatorChecks::checkAndReport(const Context &context, Report &reporter)
 
 	lowPositionAccuracy(context, reporter, lpos);
 }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+void EstimatorChecks::checkMovingBase(const Context &context, Report &reporter)
+{
+	if (context.isArmed()) { return; }
+
+	// Refresh these cached handles at the prearm boundary as well as the normal
+	// parameter-update cadence. A live enable must not leave a stale open gate.
+	// No name lookup or per-IMU parameter read is added.
+	_param_mb_role.update();
+	_param_mb_standalone.update();
+
+	const bool enabled = _param_mb_role.get() == 2;
+	moving_base_status_s status{};
+	const bool have_status = _moving_base_init_sub.copy(&status);
+	_moving_base_injected |= have_status && (status.injected || status.any_injected);
+
+	if (!enabled && !_moving_base_injected) { return; }
+
+	_param_sens_imu_mode.update();
+
+	const uint64_t now = hrt_absolute_time();
+	const bool fresh = have_status && status.timestamp && now >= status.timestamp && now - status.timestamp < 500000
+			   && status.timestamp_sample && now >= status.timestamp_sample && now - status.timestamp_sample < 500000;
+	bool owns_primary = false;
+
+	if (_param_sens_imu_mode.get() == 0) {
+		estimator_selector_status_s selector{};
+		owns_primary = _estimator_selector_status_sub.copy(&selector) && selector.timestamp && now >= selector.timestamp
+			       && now - selector.timestamp < 2_s && moving_base::initializationMatchesPrimary(status, selector);
+
+	} else if (_param_sens_imu_mode.get() == 1) {
+		sensor_selection_s sensor{};
+		owns_primary = _mb_sensor_selection_sub.copy(&sensor) && !status.multi_mode && status.estimator_instance == 0
+			       && status.gyro_device_id && status.gyro_device_id == sensor.gyro_device_id;
+	}
+
+	const bool standalone = _param_mb_standalone.get() && status.standalone;
+	const bool ready = enabled && fresh && owns_primary && status.ready && (status.injected || standalone);
+
+	if (!ready) {
+		const uint8_t reason = !enabled ? static_cast<uint8_t>(moving_base::AlignmentGuard::Reason::Configuration) :
+			!have_status || !owns_primary || (!fresh && status.stage != 5) ?
+			static_cast<uint8_t>(moving_base::AlignmentGuard::Reason::PrimaryPending) : status.reason;
+		/* EVENT
+		 * @description Complete moving-base initialization and native EKF convergence on the ground.
+		 */
+		reporter.armingCheckFailure<uint8_t>(NavModes::All, health_component_t::local_position_estimate,
+					    events::ID("check_moving_base_initialization"),
+					    events::Log::Error,
+					    "Moving-base initialization not verified (reason {1})", reason);
+
+		// 具体原因文本统一由Commander按原因码只通知一次，避免自检路径重复刷屏。
+		// armingCheckFailure仍逐次更新，保留实时故障、QGC健康状态与解锁阻止。
+
+	} else if (status.direct_warning) {
+		/* EVENT
+		 * @description The additional alignment filter was bypassed; common verification still passed.
+		 */
+		reporter.armingCheckFailure(NavModes::None, health_component_t::local_position_estimate,
+					    events::ID("check_moving_base_direct"),
+					    events::Log::Warning,
+					    "Moving-base initialization used direct fallback");
+	}
+
+	if (ready && status.heading_fallback) {
+		/* EVENT
+		 * @description Stationary native magnetic heading was used instead of dual-antenna heading. This warning does not replace native EKF convergence or native preflight checks.
+		 */
+		reporter.armingCheckFailure(NavModes::None, health_component_t::local_position_estimate,
+					    events::ID("check_moving_base_heading_fallback"), events::Log::Warning,
+					    "Moving-base used native magnetic heading fallback");
+	}
+}
+#endif
 
 void EstimatorChecks::checkEstimatorStatus(const Context &context, Report &reporter,
 		const estimator_status_s &estimator_status, NavModes required_groups)

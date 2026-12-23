@@ -150,7 +150,22 @@ void LandDetector::Run()
 
 	UpdateVehicleAtRest();
 
-	const bool at_rest = landDetected && _at_rest;
+	bool at_rest = landDetected && _at_rest;
+
+#if defined(CONFIG_MODULES_NAVIGATOR)
+	// A smoothly moving deck can be quiet enough to pass the IMU rest test.
+	// Only contradict rest with significant horizontal motion, without changing landed.
+	if (at_rest && _armed && _param_mb_tko_follow.get()
+	    && _vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING
+	    && _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF) {
+		const auto &lpos = _vehicle_local_position;
+
+		if (lpos.v_xy_valid && now_us - lpos.timestamp < 1_s && lpos.evh > 0.f) {
+			const matrix::Vector2f velocity{lpos.vx, lpos.vy};
+			at_rest = !velocity.longerThan(3.f * lpos.evh);
+		}
+	}
+#endif
 
 	// publish at 1 Hz, very first time, or when the result has changed
 	if ((hrt_elapsed_time(&_land_detected.timestamp) >= 1_s) ||

@@ -190,6 +190,9 @@ private:
 
 	DEFINE_PARAMETERS_CUSTOM_PARENT(
 		ModuleParams,
+#if defined(CONFIG_MODULES_NAVIGATOR)
+		(ParamBool<px4::params::MB_TKO_FOLLOW>) _param_mb_tko_follow,
+#endif
 		(ParamInt<px4::params::LND_FLIGHT_T_HI>) _param_total_flight_time_high,
 		(ParamInt<px4::params::LND_FLIGHT_T_LO>) _param_total_flight_time_low
 	);

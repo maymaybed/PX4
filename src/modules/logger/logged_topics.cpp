@@ -146,6 +146,28 @@ void LoggedTopics::add_default_topics()
 	add_optional_topic_multi("sensor_hygrometer", 500, 4);
 	add_optional_topic_multi("rpm", 200);
 	add_topic_multi("timesync_status", 1000, 3);
+	// Keep subscriptions when the selected estimator or reference appears after logger startup.
+	bool log_mb_estimates = false;
+#if defined(CONFIG_MAVLINK_DIALECT)
+	if (strcmp(CONFIG_MAVLINK_DIALECT, "moving_base") == 0) {
+		int32_t role = 0;
+		param_get(param_find("MB_ROLE"), &role);
+
+		if (role == 1) {
+			add_topic("moving_base_reference", 20);
+
+		} else if (role == 2) {
+			add_topic("moving_base_received", 20);
+			add_topic("moving_base_status", 100);
+			add_topic("moving_base_aligned", 20);
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			add_topic("moving_base_init_status");
+			add_topic_multi("moving_base_estimator_status");
+			log_mb_estimates = true;
+#endif
+		}
+	}
+#endif
 	add_optional_topic_multi("telemetry_status", 1000, 4);
 
 	// EKF multi topics (currently max 9 estimators)
@@ -154,9 +176,9 @@ void LoggedTopics::add_default_topics()
 #else
 	static constexpr uint8_t MAX_ESTIMATOR_INSTANCES = 6; // artificially limited until PlotJuggler fixed
 	add_optional_topic("estimator_selector_status");
-	add_optional_topic_multi("estimator_attitude", 500, MAX_ESTIMATOR_INSTANCES);
+	add_topic_multi("estimator_attitude", log_mb_estimates ? 50 : 500, MAX_ESTIMATOR_INSTANCES, !log_mb_estimates);
 	add_optional_topic_multi("estimator_global_position", 1000, MAX_ESTIMATOR_INSTANCES);
-	add_optional_topic_multi("estimator_local_position", 500, MAX_ESTIMATOR_INSTANCES);
+	add_topic_multi("estimator_local_position", log_mb_estimates ? 50 : 500, MAX_ESTIMATOR_INSTANCES, !log_mb_estimates);
 	add_optional_topic_multi("estimator_wind", 1000, MAX_ESTIMATOR_INSTANCES);
 #endif
 
@@ -172,7 +194,7 @@ void LoggedTopics::add_default_topics()
 	add_topic("estimator_innovations", 500);
 	add_topic("estimator_optical_flow_vel", 200);
 	add_topic("estimator_sensor_bias", 0);
-	add_topic("estimator_states", 1000);
+	add_topic("estimator_states", log_mb_estimates ? 50 : 1000);
 	add_topic("estimator_status", 200);
 	add_topic("estimator_status_flags", 0);
 	add_topic("yaw_estimator_status", 1000);
@@ -188,7 +210,7 @@ void LoggedTopics::add_default_topics()
 	add_optional_topic_multi("estimator_innovations", 500, MAX_ESTIMATOR_INSTANCES);
 	add_optional_topic_multi("estimator_optical_flow_vel", 200, MAX_ESTIMATOR_INSTANCES);
 	add_optional_topic_multi("estimator_sensor_bias", 0, MAX_ESTIMATOR_INSTANCES);
-	add_optional_topic_multi("estimator_states", 1000, MAX_ESTIMATOR_INSTANCES);
+	add_topic_multi("estimator_states", log_mb_estimates ? 50 : 1000, MAX_ESTIMATOR_INSTANCES, !log_mb_estimates);
 	add_optional_topic_multi("estimator_status", 200, MAX_ESTIMATOR_INSTANCES);
 	add_optional_topic_multi("estimator_status_flags", 0, MAX_ESTIMATOR_INSTANCES);
 	add_optional_topic_multi("yaw_estimator_status", 1000, MAX_ESTIMATOR_INSTANCES);

@@ -1375,6 +1375,97 @@ Mavlink::update_radio_status(const radio_status_s &radio_status)
 	pthread_mutex_unlock(&_radio_status_mutex);
 }
 
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+// 角色与链路启用判据的唯一计算入口：启动和参数更新时刷新缓存。
+// 流创建、大小计算及逐帧发送只读取缓存，不重复查询MB_参数。
+void Mavlink::update_moving_base_roles()
+{
+	_moving_base_transmitter_enabled.store(false);
+	bool receiver_enabled = false;
+	// 普通实例先退出，不查询车载参数，也不创建采集对象。
+	if (_moving_base_config_instance < 0 || _moving_base_config_instance > 2
+	    || get_protocol() != Protocol::SERIAL || is_usb_uart() || get_mode() != MAVLINK_MODE_CUSTOM) {
+		_moving_base_receiver_enabled.store(false);
+		return;
+	}
+
+	if (_moving_base_role_param == PARAM_INVALID) {
+		_moving_base_role_param = param_find("MB_ROLE");
+	}
+
+	int32_t role = 0;
+
+	if (param_get(_moving_base_role_param, &role) != 0 || (role != 1 && role != 2)) {
+		_moving_base_receiver_enabled.store(false);
+		return;
+	}
+
+	if (_moving_base_instance_param == PARAM_INVALID) {
+		_moving_base_instance_param = param_find("MB_MAV_INST");
+	}
+
+	int32_t selected = -1;
+	const bool selected_link = param_get(_moving_base_instance_param, &selected) == 0
+					   && selected == _moving_base_config_instance;
+
+	_moving_base_transmitter_enabled.store(selected_link && role == 1);
+	receiver_enabled = selected_link && role == 2;
+
+	if (moving_base_transmitter_enabled()) {
+		if (_moving_base_imu_mode_param == PARAM_INVALID) {
+			_moving_base_imu_mode_param = param_find("SENS_IMU_MODE");
+		}
+
+		_moving_base_imu_mode = -1;
+		param_get(_moving_base_imu_mode_param, &_moving_base_imu_mode);
+	}
+	_moving_base_receiver_enabled.store(receiver_enabled);
+}
+
+void Mavlink::configure_moving_base_streams()
+{
+	if (!moving_base_transmitter_enabled() && !moving_base_receiver_enabled()) {
+		return;
+	}
+
+	set_proto_version(2);
+
+	if (_protocol_version != 2) {
+		PX4_WARN("MovingBase requires MAVLink 2");
+		_moving_base_receiver_enabled.store(false);
+		_moving_base_transmitter_enabled.store(false);
+		return;
+	}
+
+	if (moving_base_receiver_enabled()) {
+		constexpr int32_t timesync_rate = 10;
+		constexpr uint64_t reference_timeout_us = 200000;
+		int32_t sys = 0;
+
+		if (param_get(param_find("MB_SRC_SYS"), &sys) != 0 || sys < 1 || sys > 255 || sys == mavlink_system.sysid) {
+			PX4_WARN("MB_SRC_SYS must be 1..255 and differ from MAV_SYS_ID");
+			_moving_base_receiver_enabled.store(false); return;
+		}
+		_moving_base_source_system = sys;
+		_receiver.configure_moving_base(sys, moving_base_source_component(), reference_timeout_us);
+		_moving_base_receiver_timesync_rate = timesync_rate;
+		configure_stream("TIMESYNC", timesync_rate);
+		configure_stream("MOVING_BASE_REPORT", 1.f);
+		return;
+	}
+	constexpr float reference_rate = 50.f;
+	// 车载参考只广播一次，不逐机复制。时间同步由各机载独立发起，车载原生处理器定向应答。
+	// 不启动车载主动同步，避免把多台机载的不同启动时钟融合成一个偏移估计。
+	configure_stream("MOVING_BASE_REFERENCE", reference_rate);
+
+}
+
+void Mavlink::moving_base_timesync_request(uint64_t token)
+{
+	if (moving_base_receiver_enabled()) { _receiver.moving_base_timesync_request(token); }
+}
+#endif
+
 int
 Mavlink::configure_streams_to_default(const char *configure_single_stream)
 {
@@ -1846,8 +1937,21 @@ Mavlink::task_main(int argc, char *argv[])
 	int temp_int_arg;
 #endif
 
-	while ((ch = px4_getopt(argc, argv, "b:r:d:n:u:o:m:t:c:fswxzZp", &myoptind, &myoptarg)) != EOF) {
+	while ((ch = px4_getopt(argc, argv, "b:r:d:n:u:o:m:t:c:I:fswxzZp", &myoptind, &myoptarg)) != EOF) {
 		switch (ch) {
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+		case 'I':
+			// 只接受单字符配置编号，拒绝把运行编号或任意字符串当作配置编号。
+			if (myoptarg[0] >= '0' && myoptarg[0] <= '2' && myoptarg[1] == '\0') {
+				_moving_base_config_instance = myoptarg[0] - '0';
+
+			} else {
+				PX4_ERR("invalid moving base configuration instance");
+				err_flag = true;
+			}
+
+			break;
+#endif
 		case 'b':
 			if (px4_get_parameter_value(myoptarg, _baudrate) != 0) {
 				PX4_ERR("baudrate parsing failed");
@@ -2186,6 +2290,14 @@ Mavlink::task_main(int argc, char *argv[])
 		PX4_ERR("configure_streams_to_default() failed");
 	}
 
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	// 角色关闭时启动脚本不传配置标记，不进入新增流配置路径。
+	if (_moving_base_config_instance >= 0) {
+		update_moving_base_roles();
+		configure_moving_base_streams();
+	}
+#endif
+
 	/* set main loop delay depending on data rate to minimize CPU overhead */
 	_main_loop_delay = (MAIN_LOOP_DELAY * 1000) / _datarate;
 
@@ -2270,6 +2382,16 @@ Mavlink::task_main(int argc, char *argv[])
 
 			// update parameters from storage
 			mavlink_update_parameters();
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+			if (_moving_base_config_instance >= 0) {
+				const bool was_receiving = moving_base_receiver_enabled();
+				update_moving_base_roles();
+				if (_moving_base_receiver_timesync_rate > 0 && was_receiving != moving_base_receiver_enabled()) {
+					// 仅管理本角色2实例自动配置的同步流，普通实例及车载路径保持原行为。
+					configure_stream("TIMESYNC", moving_base_receiver_enabled() ? _moving_base_receiver_timesync_rate : 0);
+				}
+			}
+#endif
 		}
 
 		configure_sik_radio();
@@ -3259,6 +3381,9 @@ $ mavlink stream -u 14556 -s HIGHRES_IMU -r 50
 	PRINT_MODULE_USAGE_NAME("mavlink", "communication");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("start", "Start a new instance");
 	PRINT_MODULE_USAGE_PARAM_STRING('d', "/dev/ttyS1", "<file:dev>", "Select Serial Device", true);
+#if defined(MAVLINK_MSG_ID_MOVING_BASE_REFERENCE)
+	PRINT_MODULE_USAGE_PARAM_INT('I', -1, 0, 2, "Moving base serial configuration index (autostart)", true);
+#endif
 	PRINT_MODULE_USAGE_PARAM_INT('b', 57600, 9600, 3000000, "Baudrate (can also be p:<param_name>)", true);
 	PRINT_MODULE_USAGE_PARAM_INT('r', 0, 10, 10000000, "Maximum sending data rate in B/s (if 0, use baudrate / 20)", true);
 #if defined(CONFIG_NET) || defined(__PX4_POSIX)

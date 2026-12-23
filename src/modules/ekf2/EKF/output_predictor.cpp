@@ -124,6 +124,55 @@ void OutputPredictor::reset()
 	}
 }
 
+#if defined(CONFIG_EKF2_MOVING_BASE)
+void OutputPredictor::collectMovingBaseOutput()
+{
+	// Same downsample cadence as the EKF IMU ring, even while a moving-base
+	// cold start cannot yet run correctOutputStates(). No additional allocation.
+	_output_buffer.push(_output_new);
+	_output_vert_buffer.push(_output_vert_new);
+	_output_vert_new.dt = 0.f;
+}
+
+bool OutputPredictor::hasMovingBaseOutput(uint64_t sample)
+{
+	for (unsigned i = 0; i < _output_buffer.get_length(); ++i) {
+		if (sample && _output_buffer[i].time_us == sample) { return true; }
+	}
+
+	return false;
+}
+
+void OutputPredictor::alignMovingBaseOutput(uint64_t sample, const Quatf &q, const Vector3f &velocity,
+		const Vector3f &position)
+{
+	// The current output has not been pushed yet. Match the actual delayed
+	// timestamp instead of treating the previous oldest slot as that timestamp.
+	for (unsigned i = 0; i < _output_buffer.get_length(); ++i) {
+		if (_output_buffer[i].time_us != sample) { continue; }
+
+		const Quatf rotation{(q * _output_buffer[i].quat_nominal.inversed()).normalized()};
+		const Vector3f delta_velocity = velocity - _output_buffer[i].vel;
+		const Vector3f delta_position = position - _output_buffer[i].pos;
+
+		for (unsigned j = 0; j < _output_buffer.get_length(); ++j) {
+			_output_buffer[j].quat_nominal = (rotation * _output_buffer[j].quat_nominal).normalized();
+			_output_buffer[j].vel += delta_velocity;
+			_output_buffer[j].pos += delta_position;
+			_output_vert_buffer[j].vert_vel += delta_velocity(2);
+			_output_vert_buffer[j].vert_vel_integ += delta_position(2);
+		}
+
+		_output_new.quat_nominal = (rotation * _output_new.quat_nominal).normalized();
+		_output_new.vel += delta_velocity;
+		_output_new.pos += delta_position;
+		_output_vert_new.vert_vel += delta_velocity(2);
+		_output_vert_new.vert_vel_integ += delta_position(2);
+		return;
+	}
+}
+#endif
+
 void OutputPredictor::resetQuaternion(const Quatf &quat_change)
 {
 	// add the reset amount to the output observer buffered data

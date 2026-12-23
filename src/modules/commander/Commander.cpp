@@ -1838,6 +1838,9 @@ void Commander::run()
 
 			perf_end(_preflight_check_perf);
 			checkAndInformReadyForTakeoff();
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			informMovingBaseProgress();
+#endif
 		}
 
 		// handle commands last, as the system needs to be updated to handle them
@@ -2366,6 +2369,156 @@ bool Commander::handleModeIntentionAndFailsafe()
 	       prev_failsafe_action != _failsafe.selectedAction() ||
 	       prev_failsafe_defer_state != _vehicle_status.failsafe_defer_state;
 }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+void Commander::informMovingBaseProgress()
+{
+	const bool enabled = _param_mb_role.get() == 2;
+
+	if (!enabled && !_mb_notice_active) { return; }
+
+	moving_base_status_s status{};
+	const bool have = _mb_init_sub.copy(&status);
+	_mb_notice_active |= have && (status.injected || status.any_injected);
+	const hrt_abstime now = hrt_absolute_time();
+	const bool fresh = have && status.timestamp && now >= status.timestamp && now - status.timestamp < 500_ms
+			   && status.timestamp_sample && now >= status.timestamp_sample && now - status.timestamp_sample < 500_ms;
+	bool selected_status = false;
+	if (_param_sens_imu_mode.get() == 0) {
+		estimator_selector_status_s selector{};
+		selected_status = have && _mb_selector_sub.copy(&selector) && selector.timestamp && now >= selector.timestamp
+			&& now - selector.timestamp < 2_s && moving_base::initializationMatchesPrimary(status, selector);
+	} else if (_param_sens_imu_mode.get() == 1) {
+		sensor_selection_s sensor{};
+		selected_status = have && _mb_sensor_sub.copy(&sensor) && !status.multi_mode && status.estimator_instance == 0
+			&& status.gyro_device_id && status.gyro_device_id == sensor.gyro_device_id;
+	}
+	if (enabled && !selected_status) {
+		// 切换只等待新主实例自己的状态，不把正常选择器切换当作IMU身份故障。
+		status.ready = status.heading_fallback = false;
+		status.stage = 1;
+		status.reason = static_cast<uint8_t>(moving_base::AlignmentGuard::Reason::PrimaryPending);
+	}
+	using State = MovingBaseTakeoffReminder::State;
+	State state = State::Waiting;
+
+	const bool just_armed = _mb_reminder.arming_transition(isArmed());
+
+	if (isArmed()) {
+		// A moving platform can make the native land detector report airborne
+		// immediately. Always announce arming before the native flight state.
+		state = just_armed || _vehicle_land_detected.landed ? State::Armed : State::Flying;
+
+	} else if (have && status.stage == 6 && status.injected) {
+		state = State::Realign;
+
+	} else if (enabled && fresh && status.ready && (status.injected || status.standalone)) {
+		// These are the complete native health results, including ownership and
+		// the moving-base gate, not just the alignment module's Ready bit.
+		const bool can_arm = _health_and_arming_checks.canArm(_vehicle_status.nav_state);
+		state = can_arm && _health_and_arming_checks.canArm(vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF) ? State::TakeoffReady :
+			can_arm ? State::ManualReady : State::AlignedBlocked;
+	}
+
+	// 每种原因在本次启动仅通知一次，原因来回切换也不刷屏；不在IMU/推流热路径打印。
+	const uint32_t reason_bit = uint32_t(1) << (status.reason & 31);
+	const bool waiting_notice = status.stage != 5 && moving_base::initializationIsWaiting(status.reason, status.last_reference != 0);
+	uint32_t &notified = waiting_notice ? _mb_waiting_notified[status.reason >> 5] : _mb_reason_notified[status.reason >> 5];
+	if (!isArmed() && enabled && have && state == State::Waiting
+	    && !(notified & reason_bit) && now - _mb_reason_notice_time >= 1_s) {
+		if (status.stage == 5) {
+			mavlink_log_warning(&_mavlink_log_pub, "MB %s latched: %s", moving_base::initializationCategoryText(status.reason), moving_base::initializationReasonText(status.reason));
+		} else if (waiting_notice) {
+			mavlink_log_info(&_mavlink_log_pub, "MB waiting: %s", moving_base::initializationReasonText(status.reason));
+		} else if (status.reason == 0) {
+			mavlink_log_info(&_mavlink_log_pub, "MB progress: %s", moving_base::initializationReasonText(status.reason));
+		} else {
+			mavlink_log_warning(&_mavlink_log_pub, "MB %s: %s", moving_base::initializationCategoryText(status.reason), moving_base::initializationReasonText(status.reason));
+		}
+		notified |= reason_bit;
+		_mb_reason_notice_time = now;
+	}
+
+	if (have && status.heading_fallback && !_mb_heading_fallback_warned) {
+		/* EVENT
+		 * @description Mode 1 used native magnetic heading because dual-antenna heading was unavailable. Independent verification and all native arming checks remain required.
+		 */
+		events::send(events::ID("mb_static_heading_fallback"), events::Log::Warning,
+			     "Moving-base: native magnetic heading fallback used");
+		mavlink_log_warning(&_mavlink_log_pub, "MB AIR HDG: native magnetic fallback used");
+		_mb_heading_fallback_warned = true;
+	}
+
+	if (!_mb_reminder.update(now, state)) { return; }
+
+	switch (state) {
+	case State::AlignedBlocked:
+		/* EVENT
+		 * @description Moving-base alignment passed, but native preflight checks still prevent arming.
+		 */
+		events::send(events::ID("mb_aligned_preflight_pending"), events::Log::Info, "Moving-base aligned; resolve remaining preflight checks");
+		mavlink_log_info(&_mavlink_log_pub, "MB aligned; resolve remaining preflight checks");
+		break;
+
+	case State::ManualReady:
+		/* EVENT
+		 * @description Current mode can arm. Automatic takeoff requirements have not all passed. No command is sent.
+		 */
+		events::send(events::ID("mb_manual_arm_ready"), events::Log::Info, "Moving-base verified; manual arming ready, check takeoff requirements");
+		mavlink_log_info(&_mavlink_log_pub, "MB verified: manual arming ready; check takeoff");
+		break;
+
+	case State::TakeoffReady:
+		/* EVENT
+		 * @description Alignment and native takeoff checks passed. Confirm the surroundings, then arm and take off using normal controls.
+		 */
+		events::send(events::ID("mb_takeoff_ready"), events::Log::Info, "Moving-base verified; takeoff checks passed, arm manually");
+		mavlink_log_info(&_mavlink_log_pub, "MB verified: arm manually; takeoff checks passed");
+		break;
+
+	case State::Armed:
+		/* EVENT
+		 * @description Initialization injection is stopped. Takeoff remains under normal operator controls.
+		 */
+		events::send(events::ID("mb_armed_init_locked"), events::Log::Info, "Moving-base initialization locked; use normal takeoff controls");
+		mavlink_log_info(&_mavlink_log_pub, "MB init locked; use normal takeoff controls");
+		break;
+
+	case State::Flying:
+		/* EVENT
+		 * @description Native land detection reports not landed. This is not independent proof of release from a moving platform. Native EKF and failsafes remain active; initialization does not write states in flight.
+		 */
+		events::send(events::ID("mb_flying_native_ekf"), events::Log::Info, "Moving-base flight: native EKF, initialization injection stopped");
+		mavlink_log_info(&_mavlink_log_pub, "MB flight: native EKF; init injection stopped");
+		break;
+
+	case State::Realign:
+		/* EVENT
+		 * @description A completed flight locks this initialization session. Restart the ground alignment process before another arming attempt.
+		 */
+		events::send(events::ID("mb_realign_after_disarm"), events::Log::Warning, "Moving-base: restart ground alignment before next arming");
+		mavlink_log_warning(&_mavlink_log_pub, "MB: restart ground alignment before next arm");
+		break;
+
+	case State::Waiting:
+		/* EVENT
+		 * @description Previous readiness was revoked. Keep disarmed and resolve the initialization or verification fault.
+		 */
+		events::send(events::ID("mb_readiness_lost"), events::Log::Warning, "Moving-base readiness lost; keep disarmed and realign on the ground");
+		mavlink_log_warning(&_mavlink_log_pub, "MB readiness lost; do not arm; realign on ground");
+		break;
+	}
+	if (status.direct_warning && status.injected_sample && _mb_direct_warned_sample != status.injected_sample
+	    && (state == State::AlignedBlocked || state == State::ManualReady || state == State::TakeoffReady)) {
+		_mb_direct_warned_sample = status.injected_sample;
+		/* EVENT
+		 * @description The extra alignment filter was bypassed. Shared independent verification passed, but review the warning before manual arming.
+		 */
+		events::send(events::ID("mb_direct_fallback_notice"), events::Log::Warning, "Moving-base direct fallback verified; review before arming");
+		mavlink_log_warning(&_mavlink_log_pub, "MB direct fallback verified; review before arming");
+	}
+}
+#endif
 
 void Commander::checkAndInformReadyForTakeoff()
 {

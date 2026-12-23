@@ -40,6 +40,9 @@
  */
 
 #include "ekf.h"
+#if defined(CONFIG_EKF2_MOVING_BASE)
+#include "../moving_base/MovingBaseAlignment.hpp"
+#endif
 
 #include <mathlib/mathlib.h>
 
@@ -176,10 +179,27 @@ void Ekf::reset()
 
 bool Ekf::update()
 {
+	bool moving_base_seeded = false;
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	if (_imu_updated) {
+		_control_status_prev.value = _control_status.value;
+		_state_reset_count_prev = _state_reset_status.reset_count;
+
+		if (!_filter_initialised && _mb_pending.sample) {
+			moving_base_seeded = applyMovingBaseInitialization(_imu_buffer.get_oldest().time_us);
+		}
+	}
+#endif
 	if (!_filter_initialised) {
 		_filter_initialised = initialiseFilter();
 
 		if (!_filter_initialised) {
+#if defined(CONFIG_EKF2_MOVING_BASE)
+			if (_mb_enabled && _imu_updated) {
+				_output_predictor.collectMovingBaseOutput();
+				_imu_updated = false;
+			}
+#endif
 			return false;
 		}
 	}
@@ -201,8 +221,14 @@ bool Ekf::update()
 		updateIMUBiasInhibit(imu_sample_delayed);
 
 		// perform state and covariance prediction for the main filter
-		predictCovariance(imu_sample_delayed);
-		predictState(imu_sample_delayed);
+		if (!moving_base_seeded) {
+			predictCovariance(imu_sample_delayed);
+			predictState(imu_sample_delayed);
+		}
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		if (!moving_base_seeded && _mb_pending.sample) { applyMovingBaseInitialization(imu_sample_delayed.time_us); }
+#endif
 
 		// control fusion of observation data
 		controlFusionModes(imu_sample_delayed);
@@ -253,6 +279,12 @@ bool Ekf::initialiseFilter()
 #endif // CONFIG_EKF2_TERRAIN
 
 	// reset the output predictor state history to match the EKF initial values
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	if (_mb_enabled && _output_predictor.hasMovingBaseOutput(_time_delayed_us)) {
+		_output_predictor.alignMovingBaseOutput(_time_delayed_us, _state.quat_nominal, _state.vel, _state.pos);
+		return true;
+	}
+#endif
 	_output_predictor.alignOutputFilter(_state.quat_nominal, _state.vel, _state.pos);
 
 	return true;
@@ -276,7 +308,7 @@ bool Ekf::initialiseTilt()
 	return true;
 }
 
-void Ekf::predictState(const imuSample &imu_delayed)
+Quatf Ekf::predictQuaternion(const imuSample &imu_delayed) const
 {
 	// apply imu bias corrections
 	const Vector3f delta_ang_bias_scaled = getGyroBias() * imu_delayed.delta_ang_dt;
@@ -288,7 +320,12 @@ void Ekf::predictState(const imuSample &imu_delayed)
 	const Quatf dq(AxisAnglef{corrected_delta_ang});
 
 	// rotate the previous quaternion by the delta quaternion using a quaternion multiplication
-	_state.quat_nominal = (_state.quat_nominal * dq).normalized();
+	return (_state.quat_nominal * dq).normalized();
+}
+
+void Ekf::predictState(const imuSample &imu_delayed)
+{
+	_state.quat_nominal = predictQuaternion(imu_delayed);
 	_R_to_earth = Dcmf(_state.quat_nominal);
 
 	// Calculate an earth frame delta velocity
@@ -470,3 +507,103 @@ void Ekf::print_status()
 
 	_output_predictor.print_status();
 }
+
+#if defined(CONFIG_EKF2_MOVING_BASE)
+// 原生GNSS质量与双天线准入：不新增精度、星数或定位质量门限。
+void Ekf::updateMovingBaseGnssChecks()
+{
+	if (!(_params.gnss_ctrl & static_cast<int32_t>(GnssCtrl::YAW))) { return; }
+	// 冷启动尚无倾角时原生融合未运行：在真实延迟时刻消费样本，调用同一个原生检查器。
+	// 只在MB显式启用且滤波器未初始化时运行；不伪造“已融合”，不重复消费该样本。
+	if (_mb_enabled && !_filter_initialised && _imu_updated && _gps_buffer) {
+		// 与正常融合共用真实系统标志，不能用冷启动默认“静止/运动”状态通过检查。
+		updateSystemFlags(_time_delayed_us);
+		gnssSample sample{};
+		if (_gps_buffer->pop_first_older_than(_time_delayed_us, &sample)) {
+			if (runGnssChecks(sample) && isTimedOut(_last_gps_fail_us, _min_gps_health_time_us)) {
+				_gps_checks_passed = true;
+			}
+		}
+	}
+}
+
+bool Ekf::movingBaseGnssHeadingReady() const
+{
+	return (_params.gnss_ctrl & static_cast<int32_t>(GnssCtrl::YAW))
+	       && _gps_checks_passed && _last_gps_pass_us > _last_gps_fail_us && !_control_status.flags.gps_yaw_fault && !_fault_status.flags.bad_hdg
+	       && isNewestSampleRecent(_time_last_gps_buffer_push, 2 * GNSS_MAX_INTERVAL)
+	       && isNewestSampleRecent(_time_last_gps_yaw_buffer_push, 2 * GNSS_YAW_MAX_INTERVAL)
+	       && (!_control_status.flags.gps_yaw || !_aid_src_gnss_yaw.innovation_rejected);
+}
+
+bool Ekf::requestMovingBaseInitialization(uint64_t sample, const Quatf &q, const Vector3f &velocity,
+		float heading_accuracy, bool native_heading)
+{
+	if (!_mb_enabled || _mb_initialized_sample || _mb_locked || !sample || sample != _time_delayed_us || !_imu_updated
+	    || !q.isAllFinite() || fabsf(q.norm_squared() - 1.f) > .01f || !velocity.isAllFinite()
+	    || !moving_base::validHeadingUncertainty(heading_accuracy)) {
+		return false;
+	}
+
+	if (native_heading && (_control_status.flags.in_air
+	    || !_control_status.flags.yaw_align || !(_control_status.flags.mag_hdg || _control_status.flags.mag_3D)
+	    || _control_status.flags.mag_fault || _control_status.flags.mag_field_disturbed)) { return false; }
+
+	if (!_filter_initialised && !_output_predictor.hasMovingBaseOutput(sample)) { return false; }
+
+	_mb_pending = {sample, q, velocity, heading_accuracy, native_heading};
+	return true;
+}
+
+bool Ekf::applyMovingBaseInitialization(uint64_t sample)
+{
+	if (!_mb_pending.sample || _mb_initialized_sample || _mb_locked) { return false; }
+
+	if (_mb_pending.sample != sample) {
+		_mb_pending.sample = 0; // Never apply a stale request at a later horizon.
+		return false;
+	}
+
+	if (_mb_pending.native_heading && (_control_status.flags.in_air
+	    || !(_control_status.flags.mag_hdg || _control_status.flags.mag_3D)
+	    || _control_status.flags.mag_fault || _control_status.flags.mag_field_disturbed)) {
+		_mb_pending.sample = 0;
+		return false;
+	}
+
+	const bool cold = !_filter_initialised;
+	const Quatf before = _state.quat_nominal;
+	_state.quat_nominal = _mb_pending.q.normalized();
+	_R_to_earth = Dcmf(_state.quat_nominal);
+
+	if (cold) {
+		initialiseCovariance();
+#if defined(CONFIG_EKF2_TERRAIN)
+		initHagl();
+#endif
+	}
+
+	// Match the native GNSS yaw reset floor, including when using magnetic heading.
+	const float yaw_sigma = fmaxf(_mb_pending.heading_accuracy, 1.e-2f);
+	resetQuatCov(Vector3f(sq(.03f), sq(.03f), sq(yaw_sigma)));
+	propagateQuatReset(before);
+	resetVelocityTo(_mb_pending.velocity, Vector3f(.04f, .04f, .04f));
+	_control_status.flags.tilt_align = true;
+	_control_status.flags.yaw_align = true;
+	if (!_mb_pending.native_heading) {
+		_control_status.flags.mag_heading_consistent = false;
+	}
+	// 备用航向复用原生磁航向，不将其标成外部手动航向而中断磁融合。
+	_time_last_heading_fuse = sample;
+	_filter_initialised = true;
+
+	if (cold) { _output_predictor.alignMovingBaseOutput(sample, _state.quat_nominal, _state.vel, _state.pos); }
+
+	// Snapshot the actual reset before subsequent native fusion/output prediction changes it.
+	_mb_applied_q = _state.quat_nominal;
+	_mb_applied_velocity = _state.vel;
+	_mb_initialized_sample = sample;
+	_mb_pending.sample = 0;
+	return true;
+}
+#endif // CONFIG_EKF2_MOVING_BASE

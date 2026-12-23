@@ -42,6 +42,10 @@
 #define EKF2_HPP
 
 #include "EKF/ekf.h"
+#if defined(CONFIG_EKF2_MOVING_BASE)
+# include "moving_base/MovingBaseInitializer.hpp"
+# include <uORB/topics/estimator_selector_status.h>
+#endif
 #include "Utility/PreFlightChecker.hpp"
 
 #include "EKF2Selector.hpp"
@@ -268,6 +272,13 @@ private:
 	const bool _replay_mode{false};			///< true when we use replay data from a log
 	const bool _multi_mode;
 	int _instance{0};
+#if defined(CONFIG_EKF2_MOVING_BASE)
+	bool _mb_participated{false};
+	bool _mb_diagnostics_only{false};
+	hrt_abstime _mb_diagnostics_last{};
+	hrt_abstime _mb_bootstrap_status_last{};
+	moving_base::Initializer *_mb_initializer{nullptr};
+#endif
 
 	px4::atomic_bool _task_should_exit{false};
 
@@ -497,6 +508,12 @@ private:
 	parameters *_params;	///< pointer to ekf parameter struct (located in _ekf class instance)
 
 	DEFINE_PARAMETERS(
+#if defined(CONFIG_EKF2_MOVING_BASE)
+		(ParamInt<px4::params::MB_HDG_MODE>) _param_mb_hdg_mode,
+		(ParamBool<px4::params::MB_STANDALONE>) _param_mb_standalone,
+		(ParamInt<px4::params::MB_ROLE>) _param_mb_role,
+		(ParamInt<px4::params::MB_SRC_SYS>) _param_mb_src_sys,
+#endif
 		(ParamExtInt<px4::params::EKF2_PREDICT_US>) _param_ekf2_predict_us,
 		(ParamExtFloat<px4::params::EKF2_DELAY_MAX>) _param_ekf2_delay_max,
 		(ParamExtInt<px4::params::EKF2_IMU_CTRL>) _param_ekf2_imu_ctrl,
