@@ -80,6 +80,13 @@ Takeoff::on_active()
 			if (pos_sp_triplet->current.valid) {
 				setLoiterItemFromCurrentPositionSetpoint(&_mission_item);
 
+				if (_navigator->platform_takeoff_enabled()
+				    && pos_sp_triplet->current.type == position_setpoint_s::SETPOINT_TYPE_TAKEOFF) {
+					// Capture Hold XY once, keeping the commanded takeoff altitude.
+					_mission_item.lat = _navigator->get_global_position()->lat;
+					_mission_item.lon = _navigator->get_global_position()->lon;
+				}
+
 			} else {
 				setLoiterItemFromCurrentPosition(&_mission_item);
 			}

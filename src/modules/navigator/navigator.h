@@ -81,6 +81,7 @@
 #include <uORB/topics/vehicle_land_detected.h>
 #include <uORB/topics/vehicle_local_position.h>
 #include <uORB/topics/vehicle_roi.h>
+#include <uORB/topics/takeoff_status.h>
 #include <uORB/topics/vehicle_status.h>
 #include <uORB/topics/mode_completed.h>
 #include <uORB/uORB.h>
@@ -160,6 +161,22 @@ public:
 	vehicle_global_position_s   *get_global_position() { return &_global_pos; }
 	vehicle_land_detected_s     *get_land_detected() { return &_land_detected; }
 	vehicle_local_position_s    *get_local_position() { return &_local_pos; }
+	bool platform_takeoff_enabled() const
+	{
+		return _param_mb_tko_follow.get() && _vstatus.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING;
+	}
+
+	bool takeoff_in_progress()
+	{
+		if (!platform_takeoff_enabled()) {
+			return false;
+		}
+
+		_takeoff_status_sub.update();
+		const auto &status = _takeoff_status_sub.get();
+		return status.timestamp && status.takeoff_state < takeoff_status_s::TAKEOFF_STATE_FLIGHT;
+	}
+
 	vehicle_status_s            *get_vstatus() { return &_vstatus; }
 
 	PrecLand *get_precland() { return &_precland; } /**< allow others, e.g. Mission, to use the precision land block */
@@ -297,6 +314,7 @@ private:
 	uORB::Subscription _global_pos_sub{ORB_ID(vehicle_global_position)};	/**< global position subscription */
 	uORB::Subscription _gps_pos_sub{ORB_ID(vehicle_gps_position)};		/**< gps position subscription */
 	uORB::Subscription _home_pos_sub{ORB_ID(home_position)};		/**< home position subscription */
+	uORB::SubscriptionData<takeoff_status_s> _takeoff_status_sub{ORB_ID(takeoff_status)};
 	uORB::Subscription _land_detected_sub{ORB_ID(vehicle_land_detected)};	/**< vehicle land detected subscription */
 	uORB::Subscription _pos_ctrl_landing_status_sub{ORB_ID(position_controller_landing_status)};	/**< position controller landing status subscription */
 	uORB::Subscription _traffic_sub{ORB_ID(transponder_report)};		/**< traffic subscription */
@@ -390,6 +408,7 @@ private:
 	bool geofence_allows_position(const vehicle_global_position_s &pos);
 
 	DEFINE_PARAMETERS(
+		(ParamBool<px4::params::MB_TKO_FOLLOW>) _param_mb_tko_follow,
 		(ParamFloat<px4::params::NAV_LOITER_RAD>)   _param_nav_loiter_rad,	/**< loiter radius for fixedwing */
 		(ParamFloat<px4::params::NAV_ACC_RAD>)      _param_nav_acc_rad,		/**< acceptance for takeoff */
 		(ParamFloat<px4::params::NAV_FW_ALT_RAD>)   _param_nav_fw_alt_rad,	/**< acceptance rad for fixedwing alt */

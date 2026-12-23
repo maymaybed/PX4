@@ -40,6 +40,18 @@
 
 using namespace matrix;
 
+bool FlightTaskAuto::_isPlatformTakeoff() const
+{
+	return _type == WaypointType::takeoff && _param_mb_tko_follow.get()
+	       && _sub_vehicle_status.get().vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING;
+}
+
+void FlightTaskAuto::_resetPlatformTakeoff()
+{
+	_liftoff_position.setNaN();
+	_follow_platform = false;
+}
+
 bool FlightTaskAuto::activate(const trajectory_setpoint_s &last_setpoint)
 {
 	bool ret = FlightTask::activate(last_setpoint);
@@ -74,6 +86,7 @@ bool FlightTaskAuto::activate(const trajectory_setpoint_s &last_setpoint)
 	_updateTrajConstraints();
 	_is_emergency_braking_active = false;
 	_time_last_cruise_speed_override = 0;
+	_resetPlatformTakeoff();
 
 	return ret;
 }
@@ -84,6 +97,7 @@ void FlightTaskAuto::reActivate()
 
 	// On ground, reset acceleration and velocity to zero
 	_position_smoothing.reset({0.f, 0.f, 0.f}, {0.f, 0.f, 0.7f}, _position);
+	_resetPlatformTakeoff();
 }
 
 bool FlightTaskAuto::updateInitialize()
@@ -156,6 +170,32 @@ bool FlightTaskAuto::update()
 		break;
 	}
 
+	// Track the deck during ramp-up. Freeze the last lift-off point for the climb.
+	bool seed_velocity = false;
+
+	if (_isPlatformTakeoff()) {
+		_takeoff_status_sub.update();
+		const auto &status = _takeoff_status_sub.get();
+
+		if (status.timestamp && status.takeoff_state < takeoff_status_s::TAKEOFF_STATE_FLIGHT) {
+			if (!_liftoff_position.isAllFinite()) {
+				_follow_platform = true;
+				seed_velocity = true;
+			}
+
+			_liftoff_position = _position;
+		}
+
+		if (_liftoff_position.isAllFinite()) {
+			_position_setpoint.xy() = _liftoff_position.xy();
+			// In 1.15, track recovery can select the previous waypoint at deck height.
+			_position_setpoint(2) = _triplet_target(2);
+		}
+
+	} else {
+		_resetPlatformTakeoff();
+	}
+
 	if (_param_com_obs_avoid.get()) {
 		_obstacle_avoidance.updateAvoidanceDesiredSetpoints(_position_setpoint, _velocity_setpoint, (int)_type);
 		_obstacle_avoidance.injectAvoidanceSetpoints(_position_setpoint, _velocity_setpoint, _yaw_setpoint,
@@ -173,6 +213,32 @@ bool FlightTaskAuto::update()
 	const bool should_wait_for_yaw_align = _param_mpc_yaw_mode.get() == 4 && !_yaw_sp_aligned;
 	const bool force_zero_velocity_setpoint = should_wait_for_yaw_align || _is_emergency_braking_active;
 	_updateTrajConstraints();
+
+	if (_follow_platform) {
+		constexpr float climb_priority_height = 1.f; // m above lift-off, NED
+
+		// Native avoidance supplies its own position and velocity, including failsafe hold.
+		if (force_zero_velocity_setpoint || _param_com_obs_avoid.get()
+		    || _liftoff_position(2) - _position(2) >= climb_priority_height) {
+			// One-way handover, even if altitude noise crosses the threshold again.
+			_follow_platform = false;
+
+		} else {
+			_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
+
+			// Seed once. Let the smoother limit subsequent velocity changes.
+			if (seed_velocity) {
+				_position_smoothing.forceSetVelocity({_velocity(0), _velocity(1), NAN});
+			}
+
+			for (int i = 0; i < 2; ++i) {
+				waypoints[1](i) = _position(i);
+				waypoints[2](i) = _position(i);
+				_velocity_setpoint(i) = _velocity(i);
+			}
+		}
+	}
+
 	PositionSmoothing::PositionSmoothingSetpoints smoothed_setpoints;
 	_position_smoothing.generateSetpoints(
 		_position,
@@ -450,6 +516,11 @@ bool FlightTaskAuto::_evaluateTriplets()
 						    _sub_triplet_setpoint.get().previous.lon, _triplet_prev_wp(0), _triplet_prev_wp(1));
 			_triplet_prev_wp(2) = -(_sub_triplet_setpoint.get().previous.alt - _reference_altitude);
 
+		} else if (_isPlatformTakeoff()) {
+			// A moving deck is not a previous waypoint. A synthetic leg from the arming
+			// position could send track recovery back to deck height on entry to Hold.
+			_triplet_prev_wp = _triplet_target;
+
 		} else {
 			_triplet_prev_wp = _position;
 		}
@@ -719,6 +790,10 @@ bool FlightTaskAuto::_compute_heading_from_2D_vector(float &heading, Vector2f v)
 void FlightTaskAuto::_ekfResetHandlerPositionXY(const matrix::Vector2f &delta_xy)
 {
 	_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
+
+	if (_liftoff_position.isAllFinite()) {
+		_liftoff_position.xy() += delta_xy;
+	}
 }
 
 void FlightTaskAuto::_ekfResetHandlerVelocityXY(const matrix::Vector2f &delta_vxy)
@@ -729,6 +804,10 @@ void FlightTaskAuto::_ekfResetHandlerVelocityXY(const matrix::Vector2f &delta_vx
 void FlightTaskAuto::_ekfResetHandlerPositionZ(float delta_z)
 {
 	_position_smoothing.forceSetPosition({NAN, NAN, _position(2)});
+
+	if (_liftoff_position.isAllFinite()) {
+		_liftoff_position(2) += delta_z;
+	}
 }
 
 void FlightTaskAuto::_ekfResetHandlerVelocityZ(float delta_vz)

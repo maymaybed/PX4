@@ -187,3 +187,15 @@ PARAM_DEFINE_INT32(NAV_FORCE_VT, 1);
  * @group Mission
  */
 PARAM_DEFINE_FLOAT(NAV_MIN_LTR_ALT, -1.f);
+
+/**
+ * Moving platform takeoff for multicopters
+ *
+ * During automatic takeoff, follow horizontal motion through ramp-up
+ * and the first metre of climb. Hold captures XY at takeoff completion.
+ * Enable before takeoff. Requires a valid horizontal velocity estimate.
+ *
+ * @boolean
+ * @group MovingBase 动平台
+ */
+PARAM_DEFINE_INT32(MB_TKO_FOLLOW, 0);
